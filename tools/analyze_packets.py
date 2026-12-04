@@ -368,6 +368,8 @@ def cmd_dump(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
+    # Nicknames can contain any script; don't crash on legacy console encodings.
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
 

@@ -1,13 +1,18 @@
 //! JSON export of Stygian Onslaught battle records.
 
 use std::collections::HashMap;
+use std::io::Write;
 
 use anyhow::{Result, anyhow};
+use base64::prelude::*;
 use chrono::{DateTime, Local, SecondsFormat};
+use flate2::Compression;
+use flate2::write::GzEncoder;
 use serde::Serialize;
 
 use super::{Item, PlayerData};
 use crate::good;
+use crate::signing::ExportSigner;
 use crate::stygian::{AvatarBuild, Battle, CurrentBuilds, Member, Record, StygianHistory};
 
 const FORMAT: &str = "StygianOnslaughtHistory";
@@ -19,10 +24,29 @@ struct Export {
     format: &'static str,
     version: u32,
     source: &'static str,
+    irminsul_version: &'static str,
     exported_at: String,
     uid: Option<u32>,
+    /// The key `signed` was made with.  Also inside the signed payload.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    signing_key_id: Option<u32>,
     solo: Vec<ExportRecord>,
     coop: Vec<ExportRecord>,
+    /// A signed copy of everything above, for backends.  Absent in builds
+    /// without a signing key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    signed: Option<Signed>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Signed {
+    key_id: u32,
+    /// Base64 of the gzipped, compact JSON of the export without `signed`.
+    payload: String,
+    /// Base64 Ed25519 signature of the payload's bytes (after base64
+    /// decoding, before gunzipping).
+    signature: String,
 }
 
 #[derive(Serialize)]
@@ -182,6 +206,10 @@ impl PlayerData {
     }
 
     pub fn export_stygian(&self) -> Result<String> {
+        self.export_stygian_signed(ExportSigner::embedded().as_ref())
+    }
+
+    fn export_stygian_signed(&self, signer: Option<&ExportSigner>) -> Result<String> {
         let history = self
             .stygian
             .as_ref()
@@ -196,12 +224,14 @@ impl PlayerData {
             .map(|t| t.uid)
             .find(|uid| *uid != 0);
 
-        let export = Export {
+        let mut export = Export {
             format: FORMAT,
             version: VERSION,
             source: "Irminsul",
+            irminsul_version: env!("CARGO_PKG_VERSION"),
             exported_at: Local::now().to_rfc3339_opts(SecondsFormat::Secs, false),
             uid,
+            signing_key_id: signer.map(ExportSigner::key_id),
             solo: history
                 .solo
                 .iter()
@@ -218,7 +248,11 @@ impl PlayerData {
                 .iter()
                 .map(|r| self.export_record(r, None, &items))
                 .collect(),
+            signed: None,
         };
+        if let Some(signer) = signer {
+            export.signed = Some(sign_export(&export, signer)?);
+        }
         Ok(serde_json::to_string_pretty(&export)?)
     }
 
@@ -503,6 +537,19 @@ impl PlayerData {
     }
 }
 
+/// Signs the compact JSON of `export`, which must not have `signed` set yet.
+fn sign_export(export: &Export, signer: &ExportSigner) -> Result<Signed> {
+    let json = serde_json::to_vec(export)?;
+    let mut gz = GzEncoder::new(Vec::new(), Compression::best());
+    gz.write_all(&json)?;
+    let payload = gz.finish()?;
+    Ok(Signed {
+        key_id: signer.key_id(),
+        signature: BASE64_STANDARD.encode(signer.sign(&payload)),
+        payload: BASE64_STANDARD.encode(payload),
+    })
+}
+
 fn slot_order(slot: &str) -> u8 {
     match slot {
         "flower" => 0,
@@ -539,6 +586,100 @@ mod tests {
         (0..64)
             .find_map(|skip| parse(data.get(skip..)?))
             .expect("couldn't parse packet")
+    }
+
+    fn test_player_data() -> PlayerData {
+        static DATABASE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/game_data.gz"));
+        let game_data =
+            anime_game_data::AnimeGameData::new_from_reader(GzDecoder::new(DATABASE)).unwrap();
+        PlayerData::new(game_data)
+    }
+
+    fn test_history() -> StygianHistory {
+        use crate::stygian::Team;
+        let member = |avatar_id| Member {
+            avatar_id,
+            level: 90,
+            constellation: 2,
+            element: 5,
+            costume_id: None,
+        };
+        StygianHistory {
+            solo: vec![Record {
+                schedule_id: 5269013,
+                difficulty: 6,
+                cleared_at_ms: 1_762_961_863_000,
+                players: vec![],
+                battles: vec![Battle {
+                    battlefield: 1,
+                    battle_time: 107,
+                    strongest_strike_avatar_id: 10000114,
+                    strongest_strike: 352033,
+                    highest_total_avatar_id: 10000114,
+                    highest_total_damage: 18579802,
+                    teams: vec![Team {
+                        uid: 700000000,
+                        members: vec![member(10000114), member(10000089)],
+                    }],
+                    gear_guids: vec![],
+                }],
+            }],
+            coop: vec![],
+            current_builds: None,
+        }
+    }
+
+    #[test]
+    fn signed_payload_matches_and_verifies() {
+        use std::io::Read;
+
+        use ed25519_dalek::{Signature, SigningKey, Verifier};
+
+        let mut player_data = test_player_data();
+        player_data.process_stygian(test_history());
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let verifying_key = key.verifying_key();
+        let signer = ExportSigner::new(3, key);
+
+        let json = player_data.export_stygian_signed(Some(&signer)).unwrap();
+        let mut readable: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let signed = readable.as_object_mut().unwrap().remove("signed").unwrap();
+        assert_eq!(signed["keyId"], 3);
+        assert_eq!(readable["signingKeyId"], 3);
+
+        // What a backend does: decode, verify, gunzip, parse.
+        let payload = BASE64_STANDARD
+            .decode(signed["payload"].as_str().unwrap())
+            .unwrap();
+        let signature = BASE64_STANDARD
+            .decode(signed["signature"].as_str().unwrap())
+            .unwrap();
+        let signature = Signature::from_slice(&signature).unwrap();
+        verifying_key.verify(&payload, &signature).unwrap();
+
+        let mut decoded = String::new();
+        GzDecoder::new(payload.as_slice())
+            .read_to_string(&mut decoded)
+            .unwrap();
+        let decoded: serde_json::Value = serde_json::from_str(&decoded).unwrap();
+        assert_eq!(decoded, readable);
+        assert_eq!(decoded["solo"][0]["battles"][0]["battleTime"], 107);
+
+        // Any change to the payload breaks the signature.
+        let mut tampered = payload.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 1;
+        assert!(verifying_key.verify(&tampered, &signature).is_err());
+    }
+
+    #[test]
+    fn unsigned_without_key() {
+        let mut player_data = test_player_data();
+        player_data.process_stygian(test_history());
+        let json = player_data.export_stygian_signed(None).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(value.get("signed").is_none());
+        assert!(value.get("signingKeyId").is_none());
     }
 
     /// Exports from real packets dumped by "Log raw packets" (7.2 command IDs).

@@ -28,6 +28,7 @@ auto-artifactarium = { git = "https://github.com/konkers/auto-artifactarium", re
 base64 = "0.22.1"
 chrono = "0.4.42"
 clap = { version = "4.5.47", features = ["derive"] }
+ed25519-dalek = "2.1"
 eframe = { version = "0.32", default-features = false, features = [
 	"accesskit",     # Make egui compatible with screen readers. NOTE: adds a lot of dependencies.
 	"default_fonts", # Embed the default egui fonts.
@@ -85,6 +86,12 @@ tokio = { version = "1.47.1", features = [
 ] }
 
 winresource = "0.1.23"
+# Validates the export signing key and prints its public key.
+ed25519-dalek = "2.1"
+
+[dev-dependencies]
+# Used by examples/signing_keygen.rs.
+getrandom = "0.2"
 
 [features]
 default = []

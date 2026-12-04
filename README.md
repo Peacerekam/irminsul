@@ -1,5 +1,40 @@
 ![Screenshot](docs/src/images/main-window.webp)
 
+# About this fork: Stygian Onslaught export
+
+This is an unofficial fork of [Irminsul](https://github.com/konkers/irminsul). It adds an export of your **Stygian Onslaught battle records**. HoYoLAB only shows the two most recent cycles, but the game client receives every cycle in your Battle Records Review, and this fork captures them all.
+
+Please report problems with the Stygian export here, not to upstream Irminsul or its Discord.
+
+## What gets exported
+
+A JSON file with every solo cycle and co-op record the game sends:
+
+- Each cycle: schedule ID, difficulty, total time and when the best run was set.
+- Each battlefield: battle time, strongest single strike and highest total damage (with the character), and the team: character, level, constellation, element and outfit.
+- Co-op records also include the other player's UID and nickname.
+- **Gear** (weapon and artifacts) for every solo battle, in the same format as the GOOD export:
+  - **Current cycle:** exact gear and talent levels from the game's own snapshot, with the stats the items had at the time.
+  - **Older cycles:** the game only stores the team's gear as one unsorted list, so each item is tied to a character either because that character is wearing it now (`"attribution": "equipped"`) or because it is the only possible match (`"deduced"`). Gear that can't be tied to one character is listed under the battle's `unassignedGear`. Items you no longer own are counted in `missingGearCount`.
+
+Boss names and cycle month labels aren't in the game's data, so cycles are identified by `scheduleId`.
+
+## How to use it
+
+1. Start Irminsul and start capture **before** launching Genshin, as usual.
+2. In game, open Stygian Onslaught's **Battle Records Review**. The "Stygian Onslaught" row under Packet Capture gets a checkmark.
+3. In the **Stygian Onslaught** section, save the JSON to a file or copy it to the clipboard.
+
+Items and characters are captured at login, so starting capture before the game is all it takes to include gear.
+
+## Signed exports
+
+Builds made with a signing key add a `signed` block to each export: an Ed25519-signed copy of the data, so a website accepting exports can reject files that were edited after export. It deters casual editing only, because the key ships inside the program. See [tools/SIGNED_EXPORTS.md](tools/SIGNED_EXPORTS.md) for how to make signed builds and verify exports on a backend.
+
+---
+
+The rest of this README is upstream Irminsul's.
+
 # Resources
 
 - [Docs](https://konkers.github.io/irminsul)
