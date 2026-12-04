@@ -60,6 +60,14 @@ fn embed_signing_key(out_dir: &Path) -> io::Result<()> {
     let key = env::var(SIGNING_KEY_ENV).unwrap_or_default();
     let key = key.trim();
     let contents = if key.is_empty() {
+        // Debug builds are routinely unsigned; a release build without the
+        // key is easy to hand out by mistake.
+        if env::var("PROFILE").as_deref() == Ok("release") {
+            println!(
+                "cargo:warning={SIGNING_KEY_ENV} is not set: this build's Stygian exports \
+                 will be UNSIGNED"
+            );
+        }
         "pub static KEY: Option<(u32, [u8; 32], [u8; 32])> = None;
 "
         .to_string()
