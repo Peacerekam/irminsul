@@ -1,13 +1,13 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufWriter, Write};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anime_game_data::AnimeGameData;
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 use auto_artifactarium::{
-    GameCommand, GamePacket, GameSniffer, matches_achievement_packet, matches_avatar_packet,
-    matches_item_packet,
+    ConnectionPacket, GameCommand, GamePacket, GameSniffer, matches_achievement_packet,
+    matches_avatar_packet, matches_item_packet,
 };
 use base64::prelude::*;
 use chrono::prelude::*;
@@ -15,7 +15,7 @@ use flate2::read::GzDecoder;
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
-use crate::capture::{BackendType, create_capture};
+use crate::capture::{BackendType, CaptureError, PORT_RANGE, create_capture};
 use crate::player_data::PlayerData;
 use crate::stygian::matches_stygian_packet;
 use crate::{APP_ID, AppState, DataUpdated, Message, State};
@@ -38,14 +38,140 @@ impl AppStateManager {
         let _ = self.state_tx.send(self.app_state.clone());
     }
 
-    pub fn update_capturing_state(&mut self, capturing: bool) {
+    pub fn update_capturing_state(&mut self, capturing: bool, error: Option<String>) {
         self.app_state.capturing = capturing;
+        self.app_state.capture_error = error;
         let _ = self.state_tx.send(self.app_state.clone());
     }
 
     pub fn update_timestamps(&mut self, updated: DataUpdated) {
         self.app_state.updated = updated;
         let _ = self.state_tx.send(self.app_state.clone());
+    }
+}
+
+/// What the capture task reports to the monitor.
+enum CaptureEvent {
+    Packet(Vec<u8>),
+    /// The capture stopped on its own; the reason is shown in the UI.
+    Failed(String),
+}
+
+/// How often capture statistics are logged while capturing.
+const STATS_INTERVAL: Duration = Duration::from_secs(10);
+
+/// How long capture may look stuck before a hint about the cause is logged.
+const HINT_DELAY: Duration = Duration::from_secs(30);
+
+/// Counts for each stage packets go through, so the log shows where they
+/// stop: never captured, captured but never decrypted, or decrypted but not
+/// recognised.
+#[derive(Default)]
+struct CaptureStats {
+    started: Option<Instant>,
+    last_packet: Option<Instant>,
+    packets: u64,
+    bytes: u64,
+    /// Packets the sniffer could not make sense of (not UDP on the game
+    /// ports).
+    unparsed: u64,
+    handshakes: u64,
+    disconnects: u64,
+    commands: u64,
+    recognized: u64,
+    packets_at_last_report: u64,
+    commands_at_last_report: u64,
+    /// The last hint logged, so a hint is logged again only when the
+    /// diagnosis changes.
+    last_hint: Option<String>,
+}
+
+impl CaptureStats {
+    fn start() -> Self {
+        Self {
+            started: Some(Instant::now()),
+            ..Default::default()
+        }
+    }
+
+    fn report(&mut self) {
+        let Some(started) = self.started else {
+            return;
+        };
+        let last_packet = match self.last_packet {
+            Some(at) => format!("{}s ago", at.elapsed().as_secs()),
+            None => "never".to_string(),
+        };
+        tracing::info!(
+            "Capture status after {}s: {} packets (+{}, {} unreadable), {} KiB, \
+             last packet {}; {} logins seen, {} disconnects; \
+             {} game messages decoded (+{}), {} recognised",
+            started.elapsed().as_secs(),
+            self.packets,
+            self.packets - self.packets_at_last_report,
+            self.unparsed,
+            self.bytes / 1024,
+            last_packet,
+            self.handshakes,
+            self.disconnects,
+            self.commands,
+            self.commands - self.commands_at_last_report,
+            self.recognized,
+        );
+        self.packets_at_last_report = self.packets;
+        self.commands_at_last_report = self.commands;
+
+        // Log a hint whenever the diagnosis changes, not just the first one:
+        // "no traffic yet" stops being true once the game starts.
+        if started.elapsed() >= HINT_DELAY {
+            let hint = self.hint();
+            if let Some(text) = &hint
+                && hint != self.last_hint
+            {
+                tracing::warn!("{text}");
+            }
+            self.last_hint = hint;
+        }
+    }
+
+    /// A guess at why capture looks stuck, or `None` while it looks fine.
+    fn hint(&self) -> Option<String> {
+        if self.packets == 0 {
+            Some(format!(
+                "No game traffic captured yet (UDP ports {}-{}).  If Genshin is running and \
+                 you are in game, the traffic is not reaching the capture.  A VPN or a \
+                 \"game booster\" that reroutes traffic can cause this.",
+                PORT_RANGE.0, PORT_RANGE.1
+            ))
+        } else if self.packets == self.unparsed {
+            Some(
+                "Packets are captured but none could be read as game traffic.  Please \
+                 send this log to the developer."
+                    .to_string(),
+            )
+        } else if self.commands == 0 && self.handshakes == 0 {
+            Some(
+                "Game traffic is captured, but the game's login was not.  Capture must be \
+                 running BEFORE the game connects: close Genshin completely, keep capture \
+                 running, then start the game again."
+                    .to_string(),
+            )
+        } else if self.commands == 0 {
+            Some(
+                "The game's login was seen but no game messages could be decrypted.  Look \
+                 above for \"didn't find decryption key\" (this build's keys do not match \
+                 the game version) or \"Session key dead, relaunch game\"."
+                    .to_string(),
+            )
+        } else if self.recognized == 0 && self.commands > 1000 {
+            Some(
+                "Game messages are decrypted but none were recognised as items, characters \
+                 or achievements.  The game version may have changed its message format."
+                    .to_string(),
+            )
+        } else {
+            None
+        }
     }
 }
 
@@ -56,9 +182,10 @@ pub struct Monitor {
     player_data: PlayerData,
     sniffer: GameSniffer,
     capture_cancel_token: Option<CancellationToken>,
-    packet_tx: mpsc::UnboundedSender<Vec<u8>>,
-    packet_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    capture_tx: mpsc::UnboundedSender<CaptureEvent>,
+    capture_rx: mpsc::UnboundedReceiver<CaptureEvent>,
     capture_backend: BackendType,
+    stats: CaptureStats,
 }
 
 impl Monitor {
@@ -73,7 +200,7 @@ impl Monitor {
         let player_data = PlayerData::new(game_data);
         let keys = load_keys()?;
         let sniffer = GameSniffer::new().set_initial_keys(keys);
-        let (packet_tx, packet_rx) = mpsc::unbounded_channel();
+        let (capture_tx, capture_rx) = mpsc::unbounded_channel();
 
         Ok(Self {
             app_state,
@@ -82,21 +209,46 @@ impl Monitor {
             log_packet_rx,
             sniffer,
             capture_cancel_token: None,
-            packet_tx,
-            packet_rx,
+            capture_tx,
+            capture_rx,
             capture_backend,
+            stats: CaptureStats::default(),
         })
     }
 
     pub async fn run(mut self) {
         self.app_state.update_app_state(State::Main);
+        tracing::info!("Ready");
+
+        let mut stats_timer = tokio::time::interval_at(
+            tokio::time::Instant::now() + STATS_INTERVAL,
+            STATS_INTERVAL,
+        );
+        stats_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
             #[rustfmt::skip]
-                tokio::select! {
-                    Some(packet) = self.packet_rx.recv() => self.handle_packet(packet),
-                    Some(msg) = self.ui_message_rx.recv() => self.handle_ui_msg(msg),
+            tokio::select! {
+                Some(event) = self.capture_rx.recv() => self.handle_capture_event(event),
+                Some(msg) = self.ui_message_rx.recv() => self.handle_ui_msg(msg),
+                _ = stats_timer.tick() => {
+                    if self.capture_cancel_token.is_some() {
+                        self.stats.report();
+                    }
                 }
+            }
+        }
+    }
+
+    fn handle_capture_event(&mut self, event: CaptureEvent) {
+        match event {
+            CaptureEvent::Packet(packet) => self.handle_packet(packet),
+            CaptureEvent::Failed(error) => {
+                tracing::error!("Capture stopped: {error}");
+                self.stats.report();
+                self.capture_cancel_token = None;
+                self.app_state.update_capturing_state(false, Some(error));
+            }
         }
     }
 
@@ -108,14 +260,16 @@ impl Monitor {
                 }
 
                 // Spawn capture task.
+                tracing::info!("Starting capture using {:?}", self.capture_backend);
                 let cancel_token = CancellationToken::new();
                 tokio::spawn(capture_task(
                     cancel_token.clone(),
-                    self.packet_tx.clone(),
+                    self.capture_tx.clone(),
                     self.capture_backend,
                 ));
                 self.capture_cancel_token = Some(cancel_token);
-                self.app_state.update_capturing_state(true);
+                self.stats = CaptureStats::start();
+                self.app_state.update_capturing_state(true, None);
             }
             Message::StopCapture => {
                 let Some(cancel_token) = self.capture_cancel_token.take() else {
@@ -123,7 +277,9 @@ impl Monitor {
                     return;
                 };
                 cancel_token.cancel();
-                self.app_state.update_capturing_state(false);
+                tracing::info!("Capture stopped by user");
+                self.stats.report();
+                self.app_state.update_capturing_state(false, None);
             }
             Message::ExportGenshinOptimizer(settings, reply_tx) => {
                 let _ = reply_tx.send(self.player_data.export_genshin_optimizer(&settings));
@@ -136,9 +292,37 @@ impl Monitor {
     }
 
     fn handle_packet(&mut self, packet: Vec<u8>) {
-        let Some(GamePacket::Commands(commands)) = self.sniffer.receive_packet(packet) else {
-            return;
+        let stats = &mut self.stats;
+        if stats.packets == 0 {
+            tracing::info!("First packet captured ({} bytes)", packet.len());
+        }
+        stats.packets += 1;
+        stats.bytes += packet.len() as u64;
+        stats.last_packet = Some(Instant::now());
+
+        let commands = match self.sniffer.receive_packet(packet) {
+            Some(GamePacket::Commands(commands)) => commands,
+            Some(GamePacket::Connection(ConnectionPacket::HandshakeRequested)) => {
+                stats.handshakes += 1;
+                tracing::info!("Game login handshake seen");
+                return;
+            }
+            Some(GamePacket::Connection(ConnectionPacket::Disconnected)) => {
+                stats.disconnects += 1;
+                tracing::info!("Game disconnected");
+                return;
+            }
+            Some(GamePacket::Connection(_)) => return,
+            None => {
+                stats.unparsed += 1;
+                return;
+            }
         };
+
+        if stats.commands == 0 && !commands.is_empty() {
+            tracing::info!("First game message decrypted");
+        }
+        stats.commands += commands.len() as u64;
 
         let log_packets = *self.log_packet_rx.borrow_and_update();
 
@@ -184,6 +368,7 @@ impl Monitor {
         }
 
         if has_new_data {
+            self.stats.recognized += 1;
             self.app_state.update_timestamps(updated);
         }
     }
@@ -202,13 +387,22 @@ async fn get_database(
     Ok(db)
 }
 
+/// Reads packets until cancelled.  Failures are sent to the monitor rather
+/// than returned: nothing awaits this task, so a returned error would be lost.
 async fn capture_task(
     cancel_token: CancellationToken,
-    packet_tx: mpsc::UnboundedSender<Vec<u8>>,
+    capture_tx: mpsc::UnboundedSender<CaptureEvent>,
     backend: BackendType,
-) -> Result<()> {
-    let mut capture = create_capture(backend)
-        .map_err(|e| anyhow!("Error creating packet capture using {:?}: {e}", backend))?;
+) {
+    let mut capture = match create_capture(backend) {
+        Ok(capture) => capture,
+        Err(e) => {
+            let _ = capture_tx.send(CaptureEvent::Failed(format!(
+                "Unable to start packet capture using {backend:?}: {e:#}"
+            )));
+            return;
+        }
+    };
     tracing::info!("starting capture");
     loop {
         let packet = tokio::select!(
@@ -217,18 +411,23 @@ async fn capture_task(
         );
         let packet = match packet {
             Ok(packet) => packet,
+            // The capture is gone; retrying would spin forever.
+            Err(e @ (CaptureError::CaptureClosed | CaptureError::ChannelClosed)) => {
+                let _ = capture_tx.send(CaptureEvent::Failed(format!("Packet capture ended: {e}")));
+                return;
+            }
             Err(e) => {
                 tracing::error!("Error receiving packet: {e}");
                 continue;
             }
         };
 
-        if let Err(e) = packet_tx.send(packet) {
-            tracing::error!("Error sending captured packet to monitor: {e}");
+        if capture_tx.send(CaptureEvent::Packet(packet)).is_err() {
+            tracing::error!("Monitor is gone, stopping capture");
+            return;
         }
     }
     tracing::info!("ending capture");
-    Ok(())
 }
 
 fn log_command(command: &GameCommand) -> Result<()> {

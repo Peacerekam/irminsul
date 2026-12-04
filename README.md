@@ -56,6 +56,20 @@ Irminsul accepts a handful of command line options for advanced use cases:
 
 - `--capture-backend <pktmon|pcap>`: chooses which capture backend to use. On Windows both `pktmon` (default) and `pcap` are available. On other platforms only `pcap` is available.
 - `--no-admin`: skips the automatic elevation prompt. This can be useful when you prefer to launch the application without requesting higher privileges up front.
+- `--console`: opens a debug console window with the live log. See [Troubleshooting capture](#troubleshooting-capture).
+
+## Troubleshooting capture
+
+If no checkmarks appear under Packet Capture, open the debug console: click the bug icon at the bottom right and tick **Show debug console** (or start Irminsul with `--console`). The setting is remembered, so the console opens again on the next launch. Don't close the console window itself, because that closes Irminsul too. Untick the box instead.
+
+The console shows:
+
+- At startup: the Irminsul version, whether it runs as administrator, the Windows build and the capture backend.
+- Whether capture started at all. If it couldn't start, the error is also shown in red under Packet Capture.
+- Every 10 seconds while capturing: how many packets were captured, how many game logins were seen, and how many game messages were decrypted and recognised.
+- After 30 seconds without progress: a hint about the likely cause, such as no game traffic captured, capture started after the game connected, or decryption keys that don't match the game version.
+
+Everything shown in the console is also written to the log file (Bug Report → Open log directory), except some lower-level detail.
 
 ## Features
 

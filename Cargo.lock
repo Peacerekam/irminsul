@@ -2353,6 +2353,7 @@ dependencies = [
  "egui-notify",
  "egui_extras",
  "egui_material_icons",
+ "etherparse",
  "flate2",
  "futures",
  "futures-util",

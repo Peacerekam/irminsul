@@ -9,6 +9,7 @@ use clap::Parser;
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 use tracing_appender::rolling::Rotation;
+use tracing_subscriber::filter::{FilterExt, filter_fn};
 use tracing_subscriber::prelude::*;
 use tracing_subscriber::{EnvFilter, reload};
 
@@ -17,6 +18,7 @@ use crate::player_data::ExportSettings;
 mod admin;
 mod app;
 mod capture;
+mod debug_console;
 mod good;
 mod monitor;
 mod player_data;
@@ -90,6 +92,8 @@ impl Default for DataUpdated {
 pub struct AppState {
     state: State,
     capturing: bool,
+    /// Why the last capture stopped on its own, shown under Packet Capture.
+    capture_error: Option<String>,
     updated: DataUpdated,
 }
 
@@ -98,6 +102,7 @@ impl AppState {
         AppState {
             state: State::Starting,
             capturing: false,
+            capture_error: None,
             updated: DataUpdated::new(),
         }
     }
@@ -115,6 +120,10 @@ struct Args {
         default_value_t = capture::DEFAULT_CAPTURE_BACKEND_TYPE
     )]
     capture_backend: capture::BackendType,
+
+    /// Open a debug console window showing the live log.
+    #[arg(long, default_value_t = false)]
+    console: bool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, Default)]
@@ -166,7 +175,8 @@ impl ReloadHandle {
 }
 
 fn main() -> eframe::Result {
-    let (_guard, reload_handle) = tracing_init().unwrap();
+    let (_guards, reload_handle) = tracing_init().unwrap();
+    install_panic_hook();
 
     let args = Args::parse();
 
@@ -175,7 +185,16 @@ fn main() -> eframe::Result {
         admin::ensure_admin();
     }
 
+    // After the admin check: elevating relaunches Irminsul with the same
+    // arguments, and the elevated instance is the one that should show it.
+    if args.console {
+        if let Err(e) = debug_console::show() {
+            tracing::error!("{e:#}");
+        }
+    }
+
     let capture_backend = args.capture_backend;
+    log_environment(capture_backend);
 
     let background_image_size = [1600., 1000.];
 
@@ -218,24 +237,120 @@ fn open_log_dir() -> Result<()> {
     Ok(())
 }
 
-fn tracing_init() -> Result<(tracing_appender::non_blocking::WorkerGuard, ReloadHandle)> {
+/// Log what is needed to tell why capture might not work on someone else's
+/// machine.  Logged at startup, and again when the debug console is opened so
+/// it shows up there too.
+pub fn log_environment(capture_backend: capture::BackendType) {
+    tracing::info!("Irminsul {}", env!("CARGO_PKG_VERSION"));
+    tracing::info!("Executable: {}", admin::current_exe_path());
+    tracing::info!(
+        "Arguments: {:?}",
+        std::env::args().skip(1).collect::<Vec<_>>()
+    );
+    tracing::info!("Capture backend: {capture_backend:?}");
+
+    #[cfg(windows)]
+    {
+        let is_admin: bool = unsafe { windows::Win32::UI::Shell::IsUserAnAdmin().into() };
+        tracing::info!("Running as administrator: {is_admin}");
+        tracing::info!("Windows: {}", windows_version());
+    }
+    #[cfg(unix)]
+    tracing::info!(
+        "Running as root: {}, CAP_NET_RAW: {}",
+        admin::is_root(),
+        admin::has_cap_net_raw()
+    );
+
+    match log_dir() {
+        Ok(dir) => tracing::info!("Log folder: {}", dir.display()),
+        Err(e) => tracing::warn!("Log folder unknown: {e}"),
+    }
+}
+
+/// Windows version and build, from the registry.
+#[cfg(windows)]
+fn windows_version() -> String {
+    use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
+    use windows::core::{HSTRING, w};
+
+    let read = |name: &str| -> Option<String> {
+        let mut buf = [0u16; 128];
+        let mut size = std::mem::size_of_val(&buf) as u32;
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"),
+                &HSTRING::from(name),
+                RRF_RT_REG_SZ,
+                None,
+                Some(buf.as_mut_ptr().cast()),
+                Some(&mut size),
+            )
+        };
+        if status.is_err() {
+            return None;
+        }
+        let len = (size as usize / 2).saturating_sub(1).min(buf.len());
+        Some(String::from_utf16_lossy(&buf[..len]))
+    };
+
+    let build = read("CurrentBuild").unwrap_or("unknown".into());
+    let mut product = read("ProductName").unwrap_or("unknown".into());
+    // Windows 11 still calls itself Windows 10 here; the build tells them apart.
+    if build.parse::<u32>().is_ok_and(|build| build >= 22000) {
+        product = product.replace("Windows 10", "Windows 11");
+    }
+    format!(
+        "{product} {} (build {build})",
+        read("DisplayVersion").unwrap_or_default(),
+    )
+}
+
+/// Send panics to the log.  Release builds on Windows have no console, so a
+/// panic in a background task would otherwise vanish without a trace.
+fn install_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        tracing::error!("panic: {info}");
+        default_hook(info);
+    }));
+}
+
+fn tracing_init() -> Result<(
+    [tracing_appender::non_blocking::WorkerGuard; 2],
+    ReloadHandle,
+)> {
     let appender = tracing_appender::rolling::Builder::new()
         .filename_prefix("log")
         .rotation(Rotation::DAILY)
         .max_log_files(7)
         .build(log_dir()?)?;
-    let (non_blocking_appender, guard) = tracing_appender::non_blocking(appender);
+    let (non_blocking_appender, file_guard) = tracing_appender::non_blocking(appender);
 
-    let filter = EnvFilter::new(TracingLevel::default().get_filter());
-    let (filter, reload_handle) = reload::Layer::new(filter);
-    let writer = tracing_subscriber::fmt::layer()
+    // Each output has its own filter: the log file's level is set from Power
+    // Tools, while the console always shows the capture diagnostics.
+    let file_filter = EnvFilter::new(TracingLevel::default().get_filter());
+    let (file_filter, reload_handle) = reload::Layer::new(file_filter);
+    let file_layer = tracing_subscriber::fmt::layer()
         .with_writer(non_blocking_appender)
-        .with_ansi(false);
+        .with_ansi(false)
+        .with_filter(file_filter);
+
+    let (console_writer, console_guard) =
+        tracing_appender::non_blocking(debug_console::ConsoleWriter);
+    let console_filter = EnvFilter::new(debug_console::CONSOLE_FILTER)
+        .and(filter_fn(|_| debug_console::is_enabled()));
+    let console_layer = tracing_subscriber::fmt::layer()
+        .with_writer(console_writer)
+        .with_ansi(false)
+        .with_filter(console_filter);
+
     tracing_subscriber::registry()
-        .with(filter)
-        .with(writer)
+        .with(file_layer)
+        .with(console_layer)
         .init();
     tracing::info!("Tracing initialized and logging to file.");
 
-    Ok((guard, ReloadHandle(reload_handle)))
+    Ok(([file_guard, console_guard], ReloadHandle(reload_handle)))
 }

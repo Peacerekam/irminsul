@@ -19,6 +19,7 @@ tokio = { version = "1.47.1", features = [
 	"tokio-macros",
 	"macros",
 	"rt-multi-thread",
+	"time",
 ] }
 
 anyhow = "1.0.99"
@@ -66,6 +67,7 @@ windows = { version = "0.61.3", features = [
 	"Win32_System_Console",
 	"Win32_System_Registry",
 	"Win32_UI_Shell",
+	"Win32_UI_WindowsAndMessaging",
 ] }
 
 [target.'cfg(unix)'.dependencies]
@@ -92,6 +94,9 @@ ed25519-dalek = "2.1"
 [dev-dependencies]
 # Used by examples/signing_keygen.rs.
 getrandom = "0.2"
+# Used by the capture tests to check converted packets parse like the
+# sniffer parses them.  Keep in step with auto-artifactarium's version.
+etherparse = "0.16"
 
 [features]
 default = []

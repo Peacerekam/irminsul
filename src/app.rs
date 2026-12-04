@@ -21,7 +21,7 @@ use crate::player_data::ExportSettings;
 use crate::update::check_for_app_update;
 use crate::{
     AppState, ConfirmationType, Message, ReloadHandle, State, TracingLevel, admin, capture,
-    open_log_dir, wish,
+    debug_console, log_environment, open_log_dir, wish,
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -32,6 +32,8 @@ pub struct SavedAppState {
     log_raw_packets: bool,
     #[serde(default)]
     tracing_level: TracingLevel,
+    #[serde(default)]
+    show_debug_console: bool,
 }
 
 impl Default for SavedAppState {
@@ -56,6 +58,7 @@ impl Default for SavedAppState {
             auto_start_capture: false,
             log_raw_packets: false,
             tracing_level: Default::default(),
+            show_debug_console: false,
         }
     }
 }
@@ -93,6 +96,8 @@ pub struct IrminsulApp {
     stygian_export_target: OptimizerExportTarget,
 
     restarting: bool,
+
+    capture_backend: capture::BackendType,
 
     saved_state: SavedAppState,
 }
@@ -197,6 +202,12 @@ impl IrminsulApp {
         };
 
         tracing_reload_handle.set_filter(saved_state.tracing_level.get_filter());
+        if saved_state.show_debug_console && !debug_console::is_enabled() {
+            match debug_console::show() {
+                Ok(()) => log_environment(capture_backend),
+                Err(e) => tracing::error!("{e:#}"),
+            }
+        }
         let (log_packets_tx, log_packets_rx) = watch::channel(saved_state.log_raw_packets);
         let (ui_message_tx, state_rx, wish_url_rx) =
             start_async_runtime(cc.egui_ctx.clone(), log_packets_rx, capture_backend);
@@ -228,6 +239,7 @@ impl IrminsulApp {
             stygian_save_path: None,
             stygian_export_target: OptimizerExportTarget::None,
             restarting: false,
+            capture_backend,
             state_rx,
             wish_url_rx,
         }
@@ -582,6 +594,33 @@ impl IrminsulApp {
                 Self::data_state(ui, "Achievements", app_state.updated.achievements_updated);
                 Self::data_state(ui, "Stygian Onslaught", app_state.updated.stygian_updated);
             });
+        if let Some(error) = &app_state.capture_error {
+            ui.label(RichText::new(error).color(Color32::from_hex("#e04040").unwrap()));
+        }
+    }
+
+    /// Checkbox that shows or hides the debug console.
+    fn debug_console_checkbox(&mut self, ui: &mut egui::Ui) {
+        let mut show = debug_console::is_enabled();
+        let response = ui
+            .checkbox(&mut show, "Show debug console")
+            .on_hover_text("Opens a window with Irminsul's live log, including packet capture status.");
+        if !response.changed() {
+            return;
+        }
+        if show {
+            match debug_console::show() {
+                Ok(()) => log_environment(self.capture_backend),
+                Err(e) => {
+                    tracing::error!("{e:#}");
+                    self.toasts.error(format!("{e:#}"));
+                    return;
+                }
+            }
+        } else {
+            debug_console::hide();
+        }
+        self.saved_state.show_debug_console = show;
     }
 
     fn data_state(ui: &mut egui::Ui, source: &str, last_updated: Option<Instant>) {
@@ -817,6 +856,7 @@ impl IrminsulApp {
                 .set_filter(self.saved_state.tracing_level.get_filter());
         }
         ui.end_row();
+        self.debug_console_checkbox(ui);
         ui.separator();
         egui::Sides::new().show(
             ui,
@@ -839,6 +879,9 @@ impl IrminsulApp {
                 let _ = open_log_dir();
             });
         }
+        ui.separator();
+        ui.label("If capture isn't working, the debug console shows what it sees live:");
+        self.debug_console_checkbox(ui);
         ui.separator();
         egui::Sides::new().show(
             ui,
