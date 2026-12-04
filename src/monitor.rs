@@ -17,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::capture::{BackendType, create_capture};
 use crate::player_data::PlayerData;
+use crate::stygian::matches_stygian_packet;
 use crate::{APP_ID, AppState, DataUpdated, Message, State};
 
 struct AppStateManager {
@@ -127,6 +128,9 @@ impl Monitor {
             Message::ExportGenshinOptimizer(settings, reply_tx) => {
                 let _ = reply_tx.send(self.player_data.export_genshin_optimizer(&settings));
             }
+            Message::ExportStygian(reply_tx) => {
+                let _ = reply_tx.send(self.player_data.export_stygian());
+            }
             _ => (),
         }
     }
@@ -166,6 +170,15 @@ impl Monitor {
                 );
                 self.player_data.process_achievements(&achievements);
                 updated.achievements_updated = Some(Instant::now());
+                has_new_data = true;
+            } else if let Some(history) = matches_stygian_packet(&command) {
+                tracing::info!(
+                    "Found Stygian Onslaught packet with {} solo and {} co-op records",
+                    history.solo.len(),
+                    history.coop.len()
+                );
+                self.player_data.process_stygian(history);
+                updated.stygian_updated = Some(Instant::now());
                 has_new_data = true;
             }
         }

@@ -87,6 +87,11 @@ pub struct IrminsulApp {
     optimizer_save_path: Option<PathBuf>,
     optimizer_export_target: OptimizerExportTarget,
 
+    stygian_export_rx: Option<oneshot::Receiver<Result<String>>>,
+    stygian_save_dialog: Option<FileDialog>,
+    stygian_save_path: Option<PathBuf>,
+    stygian_export_target: OptimizerExportTarget,
+
     restarting: bool,
 
     saved_state: SavedAppState,
@@ -218,6 +223,10 @@ impl IrminsulApp {
             optimizer_save_dialog: None,
             optimizer_save_path: None,
             optimizer_export_target: OptimizerExportTarget::None,
+            stygian_export_rx: None,
+            stygian_save_dialog: None,
+            stygian_save_path: None,
+            stygian_export_target: OptimizerExportTarget::None,
             restarting: false,
             state_rx,
             wish_url_rx,
@@ -241,6 +250,9 @@ impl eframe::App for IrminsulApp {
         self.toasts.show(ctx);
         if let Some(optimizer_save_dialog) = &mut self.optimizer_save_dialog {
             optimizer_save_dialog.update(ctx);
+        }
+        if let Some(stygian_save_dialog) = &mut self.stygian_save_dialog {
+            stygian_save_dialog.update(ctx);
         }
 
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -525,6 +537,8 @@ impl IrminsulApp {
         ui.separator();
         self.genshin_optimizer_ui(ui, app_state);
         ui.separator();
+        self.stygian_ui(ui, app_state);
+        ui.separator();
         self.wish_ui(ui);
         ui.separator();
         self.achievement_ui(ui, app_state);
@@ -566,6 +580,7 @@ impl IrminsulApp {
                 Self::data_state(ui, "Items", app_state.updated.items_updated);
                 Self::data_state(ui, "Characters", app_state.updated.characters_updated);
                 Self::data_state(ui, "Achievements", app_state.updated.achievements_updated);
+                Self::data_state(ui, "Stygian Onslaught", app_state.updated.stygian_updated);
             });
     }
 
@@ -647,6 +662,91 @@ impl IrminsulApp {
         ));
         self.optimizer_export_target = target;
         self.optimizer_export_rx = Some(rx);
+    }
+
+    fn stygian_ui(&mut self, ui: &mut egui::Ui, app_state: &AppState) {
+        self.stygian_handle_export(ui).toast_error(self);
+
+        ui.vertical(|ui| {
+            egui::Sides::new().show(
+                ui,
+                |ui| {
+                    Self::section_header(ui, "Stygian Onslaught");
+                    ui.label(egui_material_icons::icons::ICON_HELP).on_hover_text(
+                        "Open Stygian Onslaught's Battle Records Review in game while capturing.                           Capture items and characters in the same session to include the gear                          each team used.",
+                    );
+                },
+                |ui| {
+                    ui.add_enabled_ui(
+                        app_state.updated.stygian_updated.is_some()
+                            && self.stygian_export_rx.is_none(),
+                        |ui| {
+                            if ui
+                                .button(egui_material_icons::icons::ICON_DOWNLOAD)
+                                .clicked()
+                            {
+                                let now = Local::now();
+                                let mut dialog = FileDialog::new()
+                                    .add_file_filter_extensions("JSON files", vec!["json"])
+                                    .default_file_name(&format!(
+                                        "stygian_onslaught_{}.json",
+                                        now.format("%Y-%m-%d_%H-%M")
+                                    ));
+                                dialog.save_file();
+                                self.stygian_save_dialog = Some(dialog);
+                            }
+
+                            if let Some(dialog) = &mut self.stygian_save_dialog
+                                && let Some(path) = dialog.take_picked()
+                            {
+                                self.stygian_save_path = Some(path);
+                                self.stygian_request_export(OptimizerExportTarget::File);
+                            }
+
+                            if ui
+                                .button(egui_material_icons::icons::ICON_CONTENT_PASTE_GO)
+                                .clicked()
+                            {
+                                self.stygian_request_export(OptimizerExportTarget::Clipboard);
+                            }
+                        },
+                    );
+                },
+            );
+        });
+    }
+
+    fn stygian_request_export(&mut self, target: OptimizerExportTarget) {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.ui_message_tx.send(Message::ExportStygian(tx));
+        self.stygian_export_target = target;
+        self.stygian_export_rx = Some(rx);
+    }
+
+    fn stygian_handle_export(&mut self, ui: &mut egui::Ui) -> Result<()> {
+        let Some(rx) = self.stygian_export_rx.take() else {
+            return Ok(());
+        };
+        let json = rx.blocking_recv()??;
+
+        match std::mem::replace(&mut self.stygian_export_target, OptimizerExportTarget::None) {
+            OptimizerExportTarget::None => tracing::warn!("Unexpected json export"),
+            OptimizerExportTarget::Clipboard => {
+                ui.ctx().copy_text(json);
+                self.toasts
+                    .info("Stygian Onslaught records copied to clipboard");
+            }
+            OptimizerExportTarget::File => {
+                let path = self
+                    .stygian_save_path
+                    .take()
+                    .ok_or_else(|| anyhow!("No save file path set"))?;
+                std::fs::write(&path, json)
+                    .with_context(|| format!("Unable to write file {path:?}"))?;
+                self.toasts.info("Stygian Onslaught records saved to file");
+            }
+        }
+        Ok(())
     }
 
     fn wish_ui(&mut self, ui: &mut egui::Ui) {

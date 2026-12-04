@@ -3,11 +3,14 @@ use std::collections::HashMap;
 use anime_game_data::{AnimeGameData, Property, SkillType};
 use anyhow::Result;
 pub use auto_artifactarium::Achievement;
-pub use auto_artifactarium::r#gen::protos::{AvatarInfo, Item};
+pub use auto_artifactarium::r#gen::protos::{AvatarInfo, Item, Reliquary, Weapon};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
 use crate::good::{self, fake_uninitialized_4th_line};
+use crate::stygian::StygianHistory;
+
+mod stygian_export;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ExportSettings {
@@ -35,6 +38,7 @@ pub struct PlayerData {
     achievements: Vec<Achievement>,
     characters: Vec<AvatarInfo>,
     items: Vec<Item>,
+    stygian: Option<StygianHistory>,
 
     character_equip_guid_map: HashMap<u64, u32>,
 }
@@ -46,6 +50,7 @@ impl PlayerData {
             achievements: Vec::new(),
             characters: Vec::new(),
             items: Vec::new(),
+            stygian: None,
             character_equip_guid_map: HashMap::new(),
         }
     }
@@ -198,85 +203,99 @@ impl PlayerData {
                     return None;
                 }
                 let equip = item.equip();
-                let location = self
-                    .character_equip_guid_map
-                    .get(&item.guid)
-                    .and_then(|id| {
-                        self.game_data
-                            .get_character(*id)
-                            .ok()
-                            .map(|location| good::to_good_key(location).to_string())
-                    })
-                    .unwrap_or_default();
-
                 if !equip.has_reliquary() {
                     return None;
                 }
-                let artifact_data = self.game_data.get_artifact(item.item_id).ok()?;
-                let artifact = equip.reliquary();
-                let mut substats: IndexMap<Property, (f32, f32)> = IndexMap::new();
-                for substat_id in artifact.append_prop_id_list.iter() {
-                    let Some(substat) = self.game_data.get_affix(*substat_id).ok() else {
-                        continue;
-                    };
-                    let entry = substats
-                        .entry(substat.property)
-                        .or_insert((0., substat.value as f32));
-                    entry.0 += substat.value as f32;
-                }
-                let substats = substats
-                    .into_iter()
-                    .map(|(property, (value, initial_value))| good::Substat {
-                        key: property.good_name().to_string(),
-                        value: Self::round(property, value),
-                        initial_value: Self::round(property, initial_value),
-                    })
-                    .collect();
-                let unactivated_substats = artifact
-                    .unactivated_prop_id_list
-                    .iter()
-                    .filter_map(|substat_id| {
-                        let substat = self.game_data.get_affix(*substat_id).ok()?;
-                        Some(good::Substat {
-                            key: substat.property.good_name().to_string(),
-                            value: Self::round(substat.property, substat.value as f32),
-                            initial_value: Self::round(substat.property, substat.value as f32),
-                        })
-                    })
-                    .collect();
-                let total_rolls = artifact.append_prop_id_list.len() as u32;
+                let artifact = self.convert_artifact(item.item_id, equip.reliquary())?;
 
-                let level = artifact.level - 1;
-                let rarity = artifact_data.rarity;
-                let astral_mark = artifact.starred;
-                let elixir_crafted = !artifact.elixer_choices.is_empty();
-                let main_stat_key = self
-                    .game_data
-                    .get_property(artifact.main_prop_id)
-                    .ok()?
-                    .good_name()
-                    .to_string();
-
-                if level < settings.min_artifact_level || rarity < settings.min_artifact_rarity {
+                if artifact.level < settings.min_artifact_level
+                    || artifact.rarity < settings.min_artifact_rarity
+                {
                     return None;
                 }
 
                 Some(good::Artifact {
-                    set_key: good::to_good_key(&artifact_data.set),
-                    slot_key: artifact_data.slot.good_name().to_string(),
-                    level,
-                    rarity,
-                    main_stat_key,
-                    location,
+                    location: self.equipped_by_key(item.guid),
                     lock: equip.is_locked,
-                    substats,
-                    total_rolls,
-                    astral_mark,
-                    elixir_crafted,
-                    unactivated_substats,
+                    ..artifact
                 })
             })
             .collect()
+    }
+
+    /// GOOD key of the character that currently has `guid` equipped, or an
+    /// empty string.
+    fn equipped_by_key(&self, guid: u64) -> String {
+        self.character_equip_guid_map
+            .get(&guid)
+            .and_then(|id| {
+                self.game_data
+                    .get_character(*id)
+                    .ok()
+                    .map(|location| good::to_good_key(location).to_string())
+            })
+            .unwrap_or_default()
+    }
+
+    /// Converts an artifact to GOOD form, with an empty `location` and
+    /// `lock` unset.
+    pub(crate) fn convert_artifact(
+        &self,
+        item_id: u32,
+        artifact: &Reliquary,
+    ) -> Option<good::Artifact> {
+        let artifact_data = self.game_data.get_artifact(item_id).ok()?;
+        let mut substats: IndexMap<Property, (f32, f32)> = IndexMap::new();
+        for substat_id in artifact.append_prop_id_list.iter() {
+            let Some(substat) = self.game_data.get_affix(*substat_id).ok() else {
+                continue;
+            };
+            let entry = substats
+                .entry(substat.property)
+                .or_insert((0., substat.value as f32));
+            entry.0 += substat.value as f32;
+        }
+        let substats = substats
+            .into_iter()
+            .map(|(property, (value, initial_value))| good::Substat {
+                key: property.good_name().to_string(),
+                value: Self::round(property, value),
+                initial_value: Self::round(property, initial_value),
+            })
+            .collect();
+        let unactivated_substats = artifact
+            .unactivated_prop_id_list
+            .iter()
+            .filter_map(|substat_id| {
+                let substat = self.game_data.get_affix(*substat_id).ok()?;
+                Some(good::Substat {
+                    key: substat.property.good_name().to_string(),
+                    value: Self::round(substat.property, substat.value as f32),
+                    initial_value: Self::round(substat.property, substat.value as f32),
+                })
+            })
+            .collect();
+        let main_stat_key = self
+            .game_data
+            .get_property(artifact.main_prop_id)
+            .ok()?
+            .good_name()
+            .to_string();
+
+        Some(good::Artifact {
+            set_key: good::to_good_key(&artifact_data.set),
+            slot_key: artifact_data.slot.good_name().to_string(),
+            level: artifact.level.saturating_sub(1),
+            rarity: artifact_data.rarity,
+            main_stat_key,
+            location: String::new(),
+            lock: false,
+            substats,
+            total_rolls: artifact.append_prop_id_list.len() as u32,
+            astral_mark: artifact.starred,
+            elixir_crafted: !artifact.elixer_choices.is_empty(),
+            unactivated_substats,
+        })
     }
 
     pub fn export_genshin_optimizer_weapons(&self, settings: &ExportSettings) -> Vec<good::Weapon> {
@@ -287,50 +306,55 @@ impl PlayerData {
                     return None;
                 }
                 let equip = item.equip();
-                let location = self
-                    .character_equip_guid_map
-                    .get(&item.guid)
-                    .and_then(|id| {
-                        self.game_data
-                            .get_character(*id)
-                            .ok()
-                            .map(|location| good::to_good_key(location).to_string())
-                    })
-                    .unwrap_or_default();
                 if !equip.has_weapon() {
                     return None;
                 }
-                let weapon_data = self.game_data.get_weapon(item.item_id).ok()?;
-                let weapon = equip.weapon();
-                let refinement = weapon
-                    .affix_map
-                    .values()
-                    .cloned()
-                    .next()
-                    .unwrap_or_default()
-                    + 1;
+                let (weapon, rarity) = self.convert_weapon(item.item_id, equip.weapon())?;
 
-                let level = weapon.level;
-                let ascension = weapon.promote_level;
-
-                if level < settings.min_weapon_level
-                    || refinement < settings.min_weapon_refinement
-                    || ascension < settings.min_weapon_ascension
-                    || weapon_data.rarity < settings.min_weapon_rarity
+                if weapon.level < settings.min_weapon_level
+                    || weapon.refinement < settings.min_weapon_refinement
+                    || weapon.ascension < settings.min_weapon_ascension
+                    || rarity < settings.min_weapon_rarity
                 {
                     return None;
                 }
 
                 Some(good::Weapon {
-                    key: good::to_good_key(&weapon_data.name),
-                    level,
-                    ascension,
-                    refinement,
-                    location,
+                    location: self.equipped_by_key(item.guid),
                     lock: equip.is_locked,
+                    ..weapon
                 })
             })
             .collect()
+    }
+
+    /// Converts a weapon to GOOD form, with an empty `location` and `lock`
+    /// unset.  Also returns the weapon's rarity.
+    pub(crate) fn convert_weapon(
+        &self,
+        item_id: u32,
+        weapon: &Weapon,
+    ) -> Option<(good::Weapon, u32)> {
+        let weapon_data = self.game_data.get_weapon(item_id).ok()?;
+        let refinement = weapon
+            .affix_map
+            .values()
+            .cloned()
+            .next()
+            .unwrap_or_default()
+            + 1;
+
+        Some((
+            good::Weapon {
+                key: good::to_good_key(&weapon_data.name),
+                level: weapon.level,
+                ascension: weapon.promote_level,
+                refinement,
+                location: String::new(),
+                lock: false,
+            },
+            weapon_data.rarity,
+        ))
     }
 
     pub fn export_genshin_optimizer_materials(&self) -> HashMap<String, u32> {

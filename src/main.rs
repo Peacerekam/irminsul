@@ -20,6 +20,7 @@ mod capture;
 mod good;
 mod monitor;
 mod player_data;
+mod stygian;
 mod update;
 mod wish;
 
@@ -56,6 +57,7 @@ pub enum Message {
     StartCapture,
     StopCapture,
     ExportGenshinOptimizer(ExportSettings, oneshot::Sender<Result<String>>),
+    ExportStygian(oneshot::Sender<Result<String>>),
 }
 
 #[derive(Clone, Debug)]
@@ -63,6 +65,7 @@ pub struct DataUpdated {
     achievements_updated: Option<Instant>,
     characters_updated: Option<Instant>,
     items_updated: Option<Instant>,
+    stygian_updated: Option<Instant>,
 }
 
 impl DataUpdated {
@@ -71,6 +74,7 @@ impl DataUpdated {
             achievements_updated: None,
             characters_updated: None,
             items_updated: None,
+            stygian_updated: None,
         }
     }
 }
