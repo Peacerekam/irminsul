@@ -22,6 +22,15 @@ pub struct StygianHistory {
     /// Full builds of the characters used in the current cycle's best solo
     /// run, as they were when it was set.
     pub current_builds: Option<CurrentBuilds>,
+    /// Per cycle, the characters granted "Eminence": every character the
+    /// player has cleared that cycle's Dire difficulty with, across all runs.
+    pub eminence: Vec<Eminence>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Eminence {
+    pub schedule_id: u32,
+    pub avatar_ids: Vec<u32>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -118,6 +127,8 @@ fn parse_history_container(container: &Msg) -> Option<StygianHistory> {
             } else {
                 history.solo.push(record);
             }
+        } else if let Some(eminence) = parse_eminence(&child) {
+            history.eminence.push(eminence);
         } else if history.current_builds.is_none() {
             history.current_builds = parse_current_builds(&child);
         }
@@ -132,6 +143,9 @@ fn parse_history_container(container: &Msg) -> Option<StygianHistory> {
     history
         .coop
         .sort_by_key(|r| std::cmp::Reverse(r.schedule_id));
+    history
+        .eminence
+        .sort_by_key(|e| std::cmp::Reverse(e.schedule_id));
     Some(history)
 }
 
@@ -216,6 +230,25 @@ fn parse_member(m: &Msg) -> Option<Member> {
         constellation: m.varint(4).unwrap_or(0) as u32,
         element: m.varint(5).unwrap_or(0) as u32,
         costume_id: m.varint(3).map(|v| v as u32),
+    })
+}
+
+/// `{ 1: repeated { 1: ?, 8: avatar_id, 13: ? }, 13: schedule_id }`.
+fn parse_eminence(m: &Msg) -> Option<Eminence> {
+    let schedule_id = m.varint(13)? as u32;
+    let entries = m.messages(1);
+    if entries.is_empty() || m.with_number(1).count() != entries.len() {
+        return None;
+    }
+    let mut avatar_ids = entries
+        .iter()
+        .map(|e| avatar_id(e.varint(8)?))
+        .collect::<Option<Vec<_>>>()?;
+    avatar_ids.sort_unstable();
+    avatar_ids.dedup();
+    Some(Eminence {
+        schedule_id,
+        avatar_ids,
     })
 }
 
@@ -535,6 +568,18 @@ mod tests {
         out
     }
 
+    fn eminence(schedule_id: u64, avatar_ids: &[u64]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for id in avatar_ids {
+            out.extend(mfield(
+                1,
+                &[vfield(1, 1), vfield(8, *id), vfield(13, 1)].concat(),
+            ));
+        }
+        out.extend(vfield(13, schedule_id));
+        out
+    }
+
     #[test]
     fn parses_solo_and_coop_records() {
         let container = [
@@ -542,6 +587,8 @@ mod tests {
             vfield(6, 1),
             mfield(13, &record(5269001, &[1])),
             mfield(13, &record(5269013, &[1])),
+            mfield(15, &eminence(5269001, &[10000002, 10000023])),
+            mfield(15, &eminence(5269013, &[10000114, 10000036, 10000089])),
         ]
         .concat();
         let body = mfield(9, &container);
@@ -566,6 +613,13 @@ mod tests {
         assert_eq!(battle.gear_guids, vec![3, 1, 2]);
 
         assert_eq!(history.coop[0].battles[0].teams.len(), 2);
+
+        assert_eq!(history.eminence.len(), 2);
+        assert_eq!(history.eminence[0].schedule_id, 5269013);
+        assert_eq!(
+            history.eminence[0].avatar_ids,
+            vec![10000036, 10000089, 10000114]
+        );
     }
 
     #[test]
@@ -598,6 +652,9 @@ mod tests {
             );
         }
         println!("{} co-op records", history.coop.len());
+        for e in &history.eminence {
+            println!("eminence {}: {:?}", e.schedule_id, e.avatar_ids);
+        }
         if let Some(builds) = &history.current_builds {
             println!(
                 "builds for {}: {:?}",

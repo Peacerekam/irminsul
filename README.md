@@ -13,6 +13,7 @@ A JSON file with every solo cycle and co-op record the game sends:
 - Each cycle: schedule ID, difficulty, total time and when the best run was set.
 - Each battlefield: battle time, strongest single strike and highest total damage (with the character), and the team: character, level, constellation, element and outfit.
 - Co-op records also include the other player's UID and nickname.
+- Each solo cycle's **Eminence** list (`eminence`): every character you have cleared that cycle's Dire difficulty with, across all your runs. It can be longer than the 12 characters in the best record.
 - **Gear** (weapon and artifacts) for every solo battle, in the same format as the GOOD export:
   - **Current cycle:** exact gear and talent levels from the game's own snapshot, with the stats the items had at the time.
   - **Older cycles:** the game only stores the team's gear as one unsorted list, so each item is tied to a character either because that character is wearing it now (`"attribution": "equipped"`) or because it is the only possible match (`"deduced"`). Gear that can't be tied to one character is listed under the battle's `unassignedGear`. Items you no longer own are counted in `missingGearCount`.

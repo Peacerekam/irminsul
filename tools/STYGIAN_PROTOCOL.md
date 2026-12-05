@@ -37,7 +37,15 @@ Body
     12: current schedule_id (e.g. 5269013)
     13: repeated SoloRecord           (one per cycle; 13 in this capture)
     14: 6  (?)
-    15: repeated { 1: repeated {1: 1, 8: avatar_id, 13: 1}, 13: schedule_id }  (?)
+    15: repeated Eminence             (one per cycle)
+
+Eminence  ("Challenger 'Eminence' Details" popup)
+  1:  repeated { 1: 1 (?), 8: avatar_id, 13: 1 (?) }
+  13: schedule_id
+  Every character the player has cleared that cycle's Dire difficulty with,
+  across all runs, so it can list more than the 12 in the best record
+  (13 for 2026/11, matching the popup).  The popup's "Exalted Ones" count
+  (9 of 13) is not in this list; every entry has the same 1/13 values.
 
 SoloRecord
   6:  fixed64  clear time, unix milliseconds (when the best run was set, not the cycle start)

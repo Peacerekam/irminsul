@@ -13,7 +13,9 @@ use serde::Serialize;
 use super::{Item, PlayerData};
 use crate::good;
 use crate::signing::ExportSigner;
-use crate::stygian::{AvatarBuild, Battle, CurrentBuilds, Member, Record, StygianHistory};
+use crate::stygian::{
+    AvatarBuild, Battle, CurrentBuilds, Eminence, Member, Record, StygianHistory,
+};
 
 const FORMAT: &str = "StygianOnslaughtHistory";
 const VERSION: u32 = 1;
@@ -58,6 +60,18 @@ struct ExportRecord {
     cleared_at: Option<String>,
     players: Vec<ExportPlayer>,
     battles: Vec<ExportBattle>,
+    /// Characters granted "Eminence" this cycle: every character the player
+    /// has cleared Dire with, across all runs, not only the best one.  Solo
+    /// only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    eminence: Option<Vec<EminenceCharacter>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EminenceCharacter {
+    key: Option<String>,
+    avatar_id: u32,
 }
 
 #[derive(Serialize)]
@@ -240,13 +254,17 @@ impl PlayerData {
                         .current_builds
                         .as_ref()
                         .filter(|b| b.schedule_id == r.schedule_id);
-                    self.export_record(r, builds, &items)
+                    let eminence = history
+                        .eminence
+                        .iter()
+                        .find(|e| e.schedule_id == r.schedule_id);
+                    self.export_record(r, builds, eminence, &items)
                 })
                 .collect(),
             coop: history
                 .coop
                 .iter()
-                .map(|r| self.export_record(r, None, &items))
+                .map(|r| self.export_record(r, None, None, &items))
                 .collect(),
             signed: None,
         };
@@ -260,6 +278,7 @@ impl PlayerData {
         &self,
         record: &Record,
         builds: Option<&CurrentBuilds>,
+        eminence: Option<&Eminence>,
         items: &HashMap<u64, &Item>,
     ) -> ExportRecord {
         ExportRecord {
@@ -284,6 +303,15 @@ impl PlayerData {
                     self.export_battle(battle, snapshot.map(Vec::as_slice), items)
                 })
                 .collect(),
+            eminence: eminence.map(|e| {
+                e.avatar_ids
+                    .iter()
+                    .map(|&avatar_id| EminenceCharacter {
+                        key: self.character_key(avatar_id, None),
+                        avatar_id,
+                    })
+                    .collect()
+            }),
         }
     }
 
@@ -626,6 +654,10 @@ mod tests {
             }],
             coop: vec![],
             current_builds: None,
+            eminence: vec![Eminence {
+                schedule_id: 5269013,
+                avatar_ids: vec![10000089, 10000114],
+            }],
         }
     }
 
@@ -664,6 +696,7 @@ mod tests {
         let decoded: serde_json::Value = serde_json::from_str(&decoded).unwrap();
         assert_eq!(decoded, readable);
         assert_eq!(decoded["solo"][0]["battles"][0]["battleTime"], 107);
+        assert_eq!(decoded["solo"][0]["eminence"][1]["avatarId"], 10000114);
 
         // Any change to the payload breaks the signature.
         let mut tampered = payload.clone();
