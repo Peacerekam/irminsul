@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::capture::{BackendType, CaptureError, PORT_RANGE, create_capture};
 use crate::player_data::PlayerData;
-use crate::stygian::matches_stygian_packet;
+use crate::stygian::{StygianPacket, matches_stygian_packet};
 use crate::{APP_ID, AppState, DataUpdated, Message, RscNotice, State, network, rsc};
 
 struct AppStateManager {
@@ -553,15 +553,24 @@ impl Monitor {
                 self.player_data.process_achievements(&achievements);
                 updated.achievements_updated = Some(Instant::now());
                 has_new_data = true;
-            } else if let Some(history) = matches_stygian_packet(&command) {
-                tracing::info!(
-                    "Found Stygian Onslaught packet with {} solo and {} co-op records",
-                    history.solo.len(),
-                    history.coop.len()
-                );
-                self.player_data.process_stygian(history);
-                updated.stygian_updated = Some(Instant::now());
-                has_new_data = true;
+            } else if let Some(packet) = matches_stygian_packet(&command) {
+                match packet {
+                    StygianPacket::Own(history) => {
+                        tracing::info!(
+                            "Found Stygian Onslaught packet with {} solo and {} co-op records",
+                            history.solo.len(),
+                            history.coop.len()
+                        );
+                        self.player_data.process_stygian(history);
+                        updated.stygian_updated = Some(Instant::now());
+                        has_new_data = true;
+                    }
+                    StygianPacket::Other { uid } => {
+                        tracing::info!(
+                            "Ignored another player's Stygian Onslaught records (UID {uid})"
+                        );
+                    }
+                }
             }
         }
 

@@ -14,6 +14,27 @@ their battle times sum to the totals shown in-game.
 The history is only sent when the player opens the screen, not at login.
 Clicking between cycles in the UI sends nothing further.
 
+### Other players' records (friends)
+
+Opening another player's Stygian records from their profile sends `20075`
+(7.2). Its history has the same Record/Battle shape as the player's own, so
+shape matching alone accepts it. It must never replace the player's own
+history. Checked against 7 friends on 2026-12-10:
+
+```
+Body
+  9:  History  { 2: CurrentCycleBuilds, 8: repeated Eminence (only if they cleared Dire),
+                 11: repeated SoloRecord }      (no co-op records, no scalars)
+  11: { 6: 1, 7: repeated {..}, 12: uid }
+  15: profile card { 1: uid, 2: nickname, 6: signature, ... }
+```
+
+The player's own `21538` has no message next to the history; the only other
+top-level fields are head varints. Irminsul treats a packet as someone
+else's when a message next to the history contains a UID that also appears
+in the records (`parse_stygian_packet` in `src/stygian.rs`), and logs
+"Ignored another player's Stygian Onslaught records".
+
 Irminsul's `proto_data` is the packet head followed by the body, so field 6
 (`sent_ms`) and similar head fields appear next to the body fields when it's
 parsed as one message.

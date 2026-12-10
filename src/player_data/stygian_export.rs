@@ -596,7 +596,7 @@ mod tests {
     use flate2::read::GzDecoder;
 
     use super::*;
-    use crate::stygian::parse_stygian_history;
+    use crate::stygian::{StygianPacket, parse_stygian_packet};
 
     fn latest(dir: &Path, command_id: u16) -> Vec<u8> {
         let suffix = format!("-{command_id}.bin");
@@ -735,7 +735,10 @@ mod tests {
         });
         player_data.process_items(&items);
         player_data.process_characters(&avatars);
-        player_data.process_stygian(parse_stygian_history(&latest(&dir, 21538)).unwrap());
+        match parse_stygian_packet(&latest(&dir, 21538)) {
+            Some(StygianPacket::Own(history)) => player_data.process_stygian(history),
+            other => panic!("expected the player's own history, got {other:?}"),
+        }
 
         let json = player_data.export_stygian().unwrap();
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();

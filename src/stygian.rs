@@ -97,25 +97,78 @@ pub struct AvatarBuild {
     pub weapon: Option<(u32, Weapon)>,
 }
 
-/// Returns the Stygian Onslaught history if `command` carries it.
-pub fn matches_stygian_packet(command: &GameCommand) -> Option<StygianHistory> {
+/// A packet holding Stygian Onslaught records.
+#[derive(Clone, Debug)]
+pub enum StygianPacket {
+    /// The player's own history, from their "Battle Records Review" screen.
+    Own(StygianHistory),
+    /// Another player's records, opened from their profile (e.g. a friend's).
+    /// The records have the same shape as the player's own, so they must
+    /// never replace them.
+    Other { uid: u32 },
+}
+
+/// Returns the Stygian Onslaught records if `command` carries them.
+pub fn matches_stygian_packet(command: &GameCommand) -> Option<StygianPacket> {
     // `proto_data` is the packet head followed by the body.
     let body = command
         .proto_data
         .get(command.header_len as usize..)
         .unwrap_or(&command.proto_data);
-    parse_stygian_history(body)
+    parse_stygian_packet(body)
 }
 
-pub fn parse_stygian_history(data: &[u8]) -> Option<StygianHistory> {
+pub fn parse_stygian_packet(data: &[u8]) -> Option<StygianPacket> {
     if data.len() < MIN_PACKET_LEN {
         return None;
     }
     let top = Msg::parse(data)?;
-    top.fields
+    let (container_index, history) = top.fields.iter().enumerate().find_map(|(i, f)| {
+        let history = parse_history_container(&f.as_message()?)?;
+        Some((i, history))
+    })?;
+
+    // Another player's records come with their profile card next to the
+    // history, which names them by UID.  The player's own history never
+    // names its owner outside the records, so a sibling message carrying a
+    // UID from the records means these are someone else's.
+    let record_uids = history.record_uids();
+    let viewed_uid = top
+        .fields
         .iter()
-        .filter_map(|f| f.as_message())
-        .find_map(|inner| parse_history_container(&inner))
+        .enumerate()
+        .filter(|(i, _)| *i != container_index)
+        .filter_map(|(_, f)| f.as_message())
+        .find_map(|sibling| {
+            sibling.fields.iter().find_map(|f| match f.value {
+                Value::Varint(v) => u32::try_from(v)
+                    .ok()
+                    .filter(|uid| record_uids.contains(uid)),
+                _ => None,
+            })
+        });
+
+    Some(match viewed_uid {
+        Some(uid) => StygianPacket::Other { uid },
+        None => StygianPacket::Own(history),
+    })
+}
+
+impl StygianHistory {
+    /// Every non-zero UID named by the records' players and teams.
+    fn record_uids(&self) -> std::collections::HashSet<u32> {
+        self.solo
+            .iter()
+            .chain(&self.coop)
+            .flat_map(|r| {
+                r.players
+                    .iter()
+                    .map(|p| p.uid)
+                    .chain(r.battles.iter().flat_map(|b| b.teams.iter().map(|t| t.uid)))
+            })
+            .filter(|uid| *uid != 0)
+            .collect()
+    }
 }
 
 fn parse_history_container(container: &Msg) -> Option<StygianHistory> {
@@ -568,6 +621,13 @@ mod tests {
         out
     }
 
+    fn own(body: &[u8]) -> StygianHistory {
+        match parse_stygian_packet(body) {
+            Some(StygianPacket::Own(history)) => history,
+            other => panic!("expected the player's own history, got {other:?}"),
+        }
+    }
+
     fn eminence(schedule_id: u64, avatar_ids: &[u64]) -> Vec<u8> {
         let mut out = Vec::new();
         for id in avatar_ids {
@@ -593,7 +653,7 @@ mod tests {
         .concat();
         let body = mfield(9, &container);
 
-        let history = parse_stygian_history(&body).expect("history");
+        let history = own(&body);
         assert_eq!(history.solo.len(), 2);
         assert_eq!(history.coop.len(), 1);
         // Newest first.
@@ -625,8 +685,46 @@ mod tests {
     #[test]
     fn ignores_unrelated_packets() {
         let unrelated = mfield(6, &[vfield(1, 10000114), vfield(2, 90)].concat()).repeat(50);
-        assert!(parse_stygian_history(&unrelated).is_none());
-        assert!(parse_stygian_history(&[0xff; 400]).is_none());
+        assert!(parse_stygian_packet(&unrelated).is_none());
+        assert!(parse_stygian_packet(&[0xff; 400]).is_none());
+    }
+
+    /// Opening a friend's records sends a packet whose history has the same
+    /// shape as the player's own, with the friend's profile card next to it.
+    #[test]
+    fn recognises_another_players_records() {
+        const FRIEND: u64 = 720186291;
+        let container = [
+            mfield(11, &record(5269013, &[FRIEND])),
+            mfield(11, &record(5269012, &[FRIEND])),
+        ]
+        .concat();
+        let profile = [vfield(1, FRIEND), mfield(2, b"Friend"), vfield(3, 60)].concat();
+        let body = [
+            mfield(9, &container),
+            mfield(11, &[vfield(6, 1), vfield(12, FRIEND)].concat()),
+            mfield(15, &profile),
+        ]
+        .concat();
+
+        match parse_stygian_packet(&body) {
+            Some(StygianPacket::Other { uid }) => assert_eq!(uid, FRIEND as u32),
+            other => panic!("expected another player's records, got {other:?}"),
+        }
+    }
+
+    /// A message next to the player's own history that names no record UID
+    /// (such as the packet head) doesn't make it someone else's.
+    #[test]
+    fn own_history_with_unrelated_siblings() {
+        let container = [mfield(13, &record(5269013, &[1]))].concat();
+        let body = [
+            vfield(3, 216),
+            mfield(5, &[vfield(1, 7), vfield(2, 99)].concat()),
+            mfield(9, &container),
+        ]
+        .concat();
+        assert_eq!(own(&body).solo.len(), 1);
     }
 
     /// Decodes a real packet dumped by "Log raw packets".  Run with
@@ -638,7 +736,13 @@ mod tests {
         let data = std::fs::read(path).unwrap();
         // Logged packets include the packet head, which the parser skips over
         // because head fields don't look like records.
-        let history = parse_stygian_history(&data).expect("no Stygian history found");
+        let history = match parse_stygian_packet(&data).expect("no Stygian records found") {
+            StygianPacket::Own(history) => history,
+            StygianPacket::Other { uid } => {
+                println!("another player's records (UID {uid}), ignored");
+                return;
+            }
+        };
         for r in &history.solo {
             let total: u32 = r.battles.iter().map(|b| b.battle_time).sum();
             println!(
