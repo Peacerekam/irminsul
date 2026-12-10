@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 use crate::capture::{BackendType, CaptureError, PORT_RANGE, create_capture};
 use crate::player_data::PlayerData;
 use crate::stygian::matches_stygian_packet;
-use crate::{APP_ID, AppState, DataUpdated, Message, State};
+use crate::{APP_ID, AppState, DataUpdated, Message, RscNotice, State, rsc};
 
 struct AppStateManager {
     app_state: AppState,
@@ -44,6 +44,11 @@ impl AppStateManager {
         let _ = self.state_tx.send(self.app_state.clone());
     }
 
+    pub fn update_rsc(&mut self, notice: RscNotice) {
+        self.app_state.rsc = notice;
+        let _ = self.state_tx.send(self.app_state.clone());
+    }
+
     pub fn update_timestamps(&mut self, updated: DataUpdated) {
         self.app_state.updated = updated;
         let _ = self.state_tx.send(self.app_state.clone());
@@ -63,6 +68,10 @@ const STATS_INTERVAL: Duration = Duration::from_secs(10);
 /// How long capture may look stuck before a hint about the cause is logged.
 const HINT_DELAY: Duration = Duration::from_secs(30);
 
+/// How long after turning Receive Segment Coalescing off that packets already
+/// merged may still be dropped, before further drops count as still lost.
+const RSC_GRACE: Duration = Duration::from_secs(10);
+
 /// Counts for each stage packets go through, so the log shows where they
 /// stop: never captured, captured but never decrypted, or decrypted but not
 /// recognised.
@@ -79,6 +88,9 @@ struct CaptureStats {
     disconnects: u64,
     commands: u64,
     recognized: u64,
+    /// Oversized packet drops counted before this capture started.  See
+    /// [`rsc`].
+    drops_at_start: u64,
     packets_at_last_report: u64,
     commands_at_last_report: u64,
     /// The last hint logged, so a hint is logged again only when the
@@ -90,6 +102,7 @@ impl CaptureStats {
     fn start() -> Self {
         Self {
             started: Some(Instant::now()),
+            drops_at_start: rsc::oversized_drops(),
             ..Default::default()
         }
     }
@@ -105,7 +118,8 @@ impl CaptureStats {
         tracing::info!(
             "Capture status after {}s: {} packets (+{}, {} unreadable), {} KiB, \
              last packet {}; {} logins seen, {} disconnects; \
-             {} game messages decoded (+{}), {} recognised",
+             {} game messages decoded (+{}), {} recognised; \
+             {} packets lost for being too large",
             started.elapsed().as_secs(),
             self.packets,
             self.packets - self.packets_at_last_report,
@@ -117,6 +131,7 @@ impl CaptureStats {
             self.commands,
             self.commands - self.commands_at_last_report,
             self.recognized,
+            rsc::oversized_drops() - self.drops_at_start,
         );
         self.packets_at_last_report = self.packets;
         self.commands_at_last_report = self.commands;
@@ -186,6 +201,9 @@ pub struct Monitor {
     capture_rx: mpsc::UnboundedReceiver<CaptureEvent>,
     capture_backend: BackendType,
     stats: CaptureStats,
+    /// When Receive Segment Coalescing was turned off, and the oversized
+    /// packet drops counted by the end of [`RSC_GRACE`].
+    rsc_disabled: Option<(Instant, u64)>,
 }
 
 impl Monitor {
@@ -213,6 +231,7 @@ impl Monitor {
             capture_rx,
             capture_backend,
             stats: CaptureStats::default(),
+            rsc_disabled: None,
         })
     }
 
@@ -230,10 +249,11 @@ impl Monitor {
             #[rustfmt::skip]
             tokio::select! {
                 Some(event) = self.capture_rx.recv() => self.handle_capture_event(event),
-                Some(msg) = self.ui_message_rx.recv() => self.handle_ui_msg(msg),
+                Some(msg) = self.ui_message_rx.recv() => self.handle_ui_msg(msg).await,
                 _ = stats_timer.tick() => {
                     if self.capture_cancel_token.is_some() {
                         self.stats.report();
+                        self.check_rsc().await;
                     }
                 }
             }
@@ -252,7 +272,80 @@ impl Monitor {
         }
     }
 
-    fn handle_ui_msg(&mut self, msg: Message) {
+    /// Offer to turn off Receive Segment Coalescing once pktmon drops
+    /// packets for being too large, or say so if they are still dropped with
+    /// it off.
+    async fn check_rsc(&mut self) {
+        let drops = rsc::oversized_drops();
+        match self.app_state.app_state.rsc {
+            RscNotice::None if drops > 0 => {
+                tracing::warn!(
+                    "{drops} packets were too large for pktmon to capture and were lost.  \
+                     The network adapter's Receive Segment Coalescing merges game packets \
+                     into large ones."
+                );
+                let notice = match tokio::task::spawn_blocking(rsc::active_adapters).await {
+                    Ok(Ok(adapters)) if adapters.is_empty() => {
+                        tracing::warn!(
+                            "No physical network adapter has Receive Segment Coalescing on, \
+                             so something else is merging packets"
+                        );
+                        RscNotice::NotFound
+                    }
+                    Ok(Ok(adapters)) => {
+                        tracing::info!("Receive Segment Coalescing is on for {adapters:?}");
+                        RscNotice::Offer(adapters.into_iter().map(|a| a.name).collect())
+                    }
+                    Ok(Err(e)) => {
+                        tracing::error!("Unable to list network adapters: {e:#}");
+                        RscNotice::Failed(format!("Couldn't list network adapters: {e:#}"))
+                    }
+                    Err(e) => {
+                        tracing::error!("Listing network adapters failed: {e}");
+                        RscNotice::Failed(format!("Couldn't list network adapters: {e}"))
+                    }
+                };
+                self.app_state.update_rsc(notice);
+            }
+            RscNotice::Disabled(_) => {
+                let Some((at, baseline)) = &mut self.rsc_disabled else {
+                    return;
+                };
+                if at.elapsed() < RSC_GRACE {
+                    *baseline = drops;
+                } else if drops > *baseline {
+                    tracing::warn!(
+                        "{} more packets lost for being too large with Receive Segment \
+                         Coalescing off",
+                        drops - *baseline
+                    );
+                    self.app_state.update_rsc(RscNotice::StillLost);
+                }
+            }
+            _ => (),
+        }
+    }
+
+    async fn disable_rsc(&mut self) {
+        self.app_state.update_rsc(RscNotice::Disabling);
+        let notice = match tokio::task::spawn_blocking(rsc::disable).await {
+            Ok(Ok(adapters)) => {
+                self.rsc_disabled = Some((Instant::now(), rsc::oversized_drops()));
+                RscNotice::Disabled(adapters.into_iter().map(|a| a.name).collect())
+            }
+            Ok(Err(e)) => {
+                tracing::error!("Unable to turn off Receive Segment Coalescing: {e:#}");
+                RscNotice::Failed(format!("Couldn't turn off RSC: {e:#}"))
+            }
+            Err(e) => {
+                tracing::error!("Turning off Receive Segment Coalescing failed: {e}");
+                RscNotice::Failed(format!("Couldn't turn off RSC: {e}"))
+            }
+        };
+        self.app_state.update_rsc(notice);
+    }
+
+    async fn handle_ui_msg(&mut self, msg: Message) {
         match msg {
             Message::StartCapture => {
                 if self.capture_cancel_token.is_some() {
@@ -287,6 +380,7 @@ impl Monitor {
             Message::ExportStygian(reply_tx) => {
                 let _ = reply_tx.send(self.player_data.export_stygian());
             }
+            Message::DisableRsc => self.disable_rsc().await,
             _ => (),
         }
     }

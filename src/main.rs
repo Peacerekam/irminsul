@@ -22,6 +22,7 @@ mod debug_console;
 mod good;
 mod monitor;
 mod player_data;
+mod rsc;
 mod signing;
 mod stygian;
 mod update;
@@ -61,6 +62,7 @@ pub enum Message {
     StopCapture,
     ExportGenshinOptimizer(ExportSettings, oneshot::Sender<Result<String>>),
     ExportStygian(oneshot::Sender<Result<String>>),
+    DisableRsc,
 }
 
 #[derive(Clone, Debug)]
@@ -95,6 +97,25 @@ pub struct AppState {
     /// Why the last capture stopped on its own, shown under Packet Capture.
     capture_error: Option<String>,
     updated: DataUpdated,
+    rsc: RscNotice,
+}
+
+/// What Packet Capture shows about packets lost to Receive Segment
+/// Coalescing.  See [`rsc`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RscNotice {
+    /// No packets lost so far.
+    None,
+    /// Packets are lost: offer to turn RSC off on these adapters.
+    Offer(Vec<String>),
+    Disabling,
+    /// RSC was turned off on these adapters.
+    Disabled(Vec<String>),
+    Failed(String),
+    /// Packets are lost but no adapter has RSC on.
+    NotFound,
+    /// Packets are still lost after Irminsul turned RSC off.
+    StillLost,
 }
 
 impl AppState {
@@ -104,6 +125,7 @@ impl AppState {
             capturing: false,
             capture_error: None,
             updated: DataUpdated::new(),
+            rsc: RscNotice::None,
         }
     }
 }
@@ -196,6 +218,10 @@ fn main() -> eframe::Result {
     let capture_backend = args.capture_backend;
     log_environment(capture_backend);
 
+    // In case the last run turned Receive Segment Coalescing off and didn't
+    // exit cleanly.
+    rsc::restore_if_needed();
+
     let background_image_size = [1600., 1000.];
 
     let native_options = eframe::NativeOptions {
@@ -211,7 +237,7 @@ fn main() -> eframe::Result {
         persist_window: false,
         ..Default::default()
     };
-    eframe::run_native(
+    let result = eframe::run_native(
         "Irminsul",
         native_options,
         Box::new(move |cc| {
@@ -221,7 +247,10 @@ fn main() -> eframe::Result {
                 capture_backend,
             )))
         }),
-    )
+    );
+
+    rsc::restore_if_needed();
+    result
 }
 
 fn log_dir() -> Result<PathBuf> {
@@ -346,9 +375,13 @@ fn tracing_init() -> Result<(
         .with_ansi(false)
         .with_filter(console_filter);
 
+    let drop_detector =
+        rsc::DropDetector.with_filter(tracing_subscriber::filter::LevelFilter::WARN);
+
     tracing_subscriber::registry()
         .with(file_layer)
         .with(console_layer)
+        .with(drop_detector)
         .init();
     tracing::info!("Tracing initialized and logging to file.");
 

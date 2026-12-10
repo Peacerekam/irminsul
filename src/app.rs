@@ -20,8 +20,8 @@ use crate::monitor::Monitor;
 use crate::player_data::ExportSettings;
 use crate::update::check_for_app_update;
 use crate::{
-    AppState, ConfirmationType, Message, ReloadHandle, State, TracingLevel, admin, capture,
-    debug_console, log_environment, open_log_dir, wish,
+    AppState, ConfirmationType, Message, ReloadHandle, RscNotice, State, TracingLevel, admin,
+    capture, debug_console, log_environment, open_log_dir, wish,
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -597,6 +597,70 @@ impl IrminsulApp {
         if let Some(error) = &app_state.capture_error {
             ui.label(RichText::new(error).color(Color32::from_hex("#e04040").unwrap()));
         }
+        self.rsc_ui(ui, &app_state.rsc);
+    }
+
+    /// Shown once packets are lost to Receive Segment Coalescing.  See
+    /// [`crate::rsc`].
+    fn rsc_ui(&mut self, ui: &mut egui::Ui, notice: &RscNotice) {
+        let warning = |ui: &mut egui::Ui, text: &str| {
+            ui.label(RichText::new(text).color(Color32::from_hex("#e0a040").unwrap()));
+        };
+        const LOST: &str = "Some game packets were too large to capture, so data may be \
+            missing.";
+
+        match notice {
+            RscNotice::None => (),
+            RscNotice::Offer(adapters) => {
+                warning(
+                    ui,
+                    &format!(
+                        "{LOST} Your network adapter merges them (Receive Segment \
+                         Coalescing). Irminsul can turn that off until you close it."
+                    ),
+                );
+                if ui
+                    .button("Turn off RSC")
+                    .on_hover_text(format!(
+                        "Turns off Receive Segment Coalescing on: {}. Your network drops \
+                         for a few seconds while it changes, and again when Irminsul turns \
+                         it back on as it closes (or on its next start, if it crashes).",
+                        adapters.join(", ")
+                    ))
+                    .clicked()
+                {
+                    let _ = self.ui_message_tx.send(Message::DisableRsc);
+                }
+            }
+            RscNotice::Disabling => {
+                ui.horizontal(|ui| {
+                    ui.label("Turning off RSC");
+                    ui.spinner();
+                });
+            }
+            RscNotice::Disabled(adapters) => {
+                ui.label(
+                    "RSC is off until Irminsul closes. Restart the game, then open the \
+                     missing screens again.",
+                )
+                .on_hover_text(format!("Turned off on: {}", adapters.join(", ")));
+            }
+            RscNotice::Failed(error) => {
+                ui.label(RichText::new(error).color(Color32::from_hex("#e04040").unwrap()));
+            }
+            RscNotice::NotFound => warning(
+                ui,
+                &format!(
+                    "{LOST} No network adapter has Receive Segment Coalescing on, so the \
+                     cause is unknown. Please send a bug report (bug icon)."
+                ),
+            ),
+            RscNotice::StillLost => warning(
+                ui,
+                "Packets are still too large to capture with RSC off. Please send a bug \
+                 report (bug icon).",
+            ),
+        }
     }
 
     /// Checkbox that shows or hides the debug console.
@@ -857,6 +921,20 @@ impl IrminsulApp {
         }
         ui.end_row();
         self.debug_console_checkbox(ui);
+        if ui
+            .button("Simulate oversized packet drop")
+            .on_hover_text(
+                "Logs the warning pktmon gives when it drops a packet too large to capture, \
+                 to test the network adapter (RSC) notice. Shows within 10 s while capturing.",
+            )
+            .clicked()
+        {
+            // Through the log crate, as pktmon logs it.
+            log::warn!(
+                target: "pktmon::realtime",
+                "Packet monitor stream warning reason: 122, packet length: 9064 (simulated)"
+            );
+        }
         ui.separator();
         egui::Sides::new().show(
             ui,

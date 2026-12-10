@@ -72,6 +72,12 @@ The console shows:
 
 Everything shown in the console is also written to the log file (Bug Report → Open log directory), except some lower-level detail.
 
+### Packets too large to capture
+
+Some network adapters (wired ones especially, such as Realtek 2.5GbE) merge incoming game packets with Receive Segment Coalescing (RSC). pktmon can't capture the merged packets, so data goes missing: checkmarks that never appear, or only some of them. The console then shows `Packet monitor stream warning reason: 122, packet length: 9064` followed by many `missed reading packets` lines. See [upstream issue #163](https://github.com/konkers/irminsul/issues/163).
+
+When this happens Irminsul shows a notice under Packet Capture with a **Turn off RSC** button. It turns RSC off on the physical network adapters that have it on, which briefly drops the network connection. Restart the game afterwards. Irminsul turns RSC back on when it closes, or on its next start if it didn't close cleanly; what to restore is kept in `rsc_restore.json` in Irminsul's data folder.
+
 ## Features
 
 In it's current state Irminsul supports:
