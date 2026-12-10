@@ -10,12 +10,20 @@ use tokio::sync::{mpsc, watch};
 
 use crate::{AppState, Message, State};
 
+/// Where updates come from: this fork, not upstream konkers/irminsul, whose
+/// releases lack the fork's features and would replace it.
+const UPDATE_REPO_OWNER: &str = "Peacerekam";
+const UPDATE_REPO_NAME: &str = "irminsul";
+
+/// The fork's GitHub page, linked from the app.  Same repository as updates.
+pub const REPO_URL: &str = "https://github.com/Peacerekam/irminsul";
+
 pub fn check_for_new_version() -> Result<Option<Release>> {
     // This needs to be outside of an async context otherwise it panics.
     let releases = thread::spawn(move || -> Result<Vec<Release>> {
         let releases = self_update::backends::github::ReleaseList::configure()
-            .repo_owner("konkers")
-            .repo_name("irminsul")
+            .repo_owner(UPDATE_REPO_OWNER)
+            .repo_name(UPDATE_REPO_NAME)
             .build()?
             .fetch()?;
         Ok(releases)
@@ -26,14 +34,15 @@ pub fn check_for_new_version() -> Result<Option<Release>> {
         .context("error fetching releases")?;
 
     // Assume the first release is the latest.
-    let release = releases
-        .first()
-        .ok_or(anyhow!("No releases found"))?
-        .clone();
+    let Some(release) = releases.first().cloned() else {
+        tracing::info!("No releases published yet, continuing with app startup");
+        return Ok(None);
+    };
 
-    if release.version == self_update::cargo_crate_version!() {
+    let current = self_update::cargo_crate_version!();
+    if !is_newer(current, &release.version) {
         tracing::info!(
-            "{} is current, continuing with app startup",
+            "{current} is current (latest release {}), continuing with app startup",
             release.version
         );
         return Ok(None);
@@ -46,6 +55,16 @@ pub fn check_for_new_version() -> Result<Option<Release>> {
     );
 
     Ok(Some(release))
+}
+
+/// Whether `latest` is a newer version than `current`, so an older or equal
+/// release is never offered.  An unreadable version is offered only if it
+/// differs, as before.
+fn is_newer(current: &str, latest: &str) -> bool {
+    self_update::version::bump_is_greater(current, latest).unwrap_or_else(|e| {
+        tracing::warn!("Unable to compare versions {current} and {latest}: {e}");
+        current != latest
+    })
 }
 
 /// Find the asset matching the platform we're running on.
@@ -242,6 +261,15 @@ mod tests {
         "irminsul.exe",
         "irminsul-linux-x64",
     ];
+
+    #[test]
+    fn only_newer_versions_are_offered() {
+        assert!(is_newer("0.2.3", "0.2.4"));
+        assert!(is_newer("0.2.3", "0.3.0"));
+        assert!(!is_newer("0.2.3", "0.2.3"));
+        assert!(!is_newer("0.2.3", "0.2.2"));
+        assert!(!is_newer("0.2.3", "0.2.3-beta.1"));
+    }
 
     #[test]
     fn picks_the_asset_for_this_platform() {

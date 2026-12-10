@@ -352,8 +352,7 @@ impl eframe::App for IrminsulApp {
                         .add(Button::new(RichText::new(GITHUB).size(16.)).frame(false))
                         .clicked()
                     {
-                        ui.ctx()
-                            .open_url(OpenUrl::new_tab("https://github.com/konkers/irminsul"));
+                        ui.ctx().open_url(OpenUrl::new_tab(crate::update::REPO_URL));
                     }
 
                     let button = ui.add(
@@ -966,9 +965,10 @@ impl IrminsulApp {
             |_ui| {},
             |ui| {
                 if ui.button("New GitHub Issue").clicked() {
-                    ui.ctx().open_url(OpenUrl::new_tab(
-                        "https://github.com/konkers/irminsul/issues/new",
-                    ));
+                    ui.ctx().open_url(OpenUrl::new_tab(format!(
+                        "{}/issues/new",
+                        crate::update::REPO_URL
+                    )));
                     ui.close()
                 }
                 if ui.button("Cancel").clicked() {
