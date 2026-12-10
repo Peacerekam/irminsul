@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 use crate::capture::{BackendType, CaptureError, PORT_RANGE, create_capture};
 use crate::player_data::PlayerData;
 use crate::stygian::matches_stygian_packet;
-use crate::{APP_ID, AppState, DataUpdated, Message, RscNotice, State, rsc};
+use crate::{APP_ID, AppState, DataUpdated, Message, RscNotice, State, network, rsc};
 
 struct AppStateManager {
     app_state: AppState,
@@ -38,9 +38,16 @@ impl AppStateManager {
         let _ = self.state_tx.send(self.app_state.clone());
     }
 
+    /// Also clears the capture hint, which is about the capture that ended.
     pub fn update_capturing_state(&mut self, capturing: bool, error: Option<String>) {
         self.app_state.capturing = capturing;
         self.app_state.capture_error = error;
+        self.app_state.capture_hint = None;
+        let _ = self.state_tx.send(self.app_state.clone());
+    }
+
+    pub fn update_capture_hint(&mut self, hint: Option<CaptureHint>) {
+        self.app_state.capture_hint = hint;
         let _ = self.state_tx.send(self.app_state.clone());
     }
 
@@ -93,9 +100,6 @@ struct CaptureStats {
     drops_at_start: u64,
     packets_at_last_report: u64,
     commands_at_last_report: u64,
-    /// The last hint logged, so a hint is logged again only when the
-    /// diagnosis changes.
-    last_hint: Option<String>,
 }
 
 impl CaptureStats {
@@ -135,58 +139,128 @@ impl CaptureStats {
         );
         self.packets_at_last_report = self.packets;
         self.commands_at_last_report = self.commands;
-
-        // Log a hint whenever the diagnosis changes, not just the first one:
-        // "no traffic yet" stops being true once the game starts.
-        if started.elapsed() >= HINT_DELAY {
-            let hint = self.hint();
-            if let Some(text) = &hint
-                && hint != self.last_hint
-            {
-                tracing::warn!("{text}");
-            }
-            self.last_hint = hint;
-        }
     }
 
     /// A guess at why capture looks stuck, or `None` while it looks fine.
-    fn hint(&self) -> Option<String> {
+    /// VPN names are filled in later, by [`Monitor::update_hint`].
+    fn hint(&self) -> Option<CaptureHint> {
         if self.packets == 0 {
-            Some(format!(
-                "No game traffic captured yet (UDP ports {}-{}).  If Genshin is running and \
-                 you are in game, the traffic is not reaching the capture.  A VPN or a \
-                 \"game booster\" that reroutes traffic can cause this.",
-                PORT_RANGE.0, PORT_RANGE.1
-            ))
+            Some(CaptureHint::NoTraffic { vpns: Vec::new() })
         } else if self.packets == self.unparsed {
-            Some(
-                "Packets are captured but none could be read as game traffic.  Please \
-                 send this log to the developer."
-                    .to_string(),
-            )
+            Some(CaptureHint::Unreadable)
         } else if self.commands == 0 && self.handshakes == 0 {
-            Some(
-                "Game traffic is captured, but the game's login was not.  Capture must be \
-                 running BEFORE the game connects: close Genshin completely, keep capture \
-                 running, then start the game again."
-                    .to_string(),
-            )
+            Some(CaptureHint::LoginMissed)
         } else if self.commands == 0 {
-            Some(
-                "The game's login was seen but no game messages could be decrypted.  Look \
-                 above for \"didn't find decryption key\" (this build's keys do not match \
-                 the game version) or \"Session key dead, relaunch game\"."
-                    .to_string(),
-            )
+            Some(CaptureHint::NotDecrypted { vpns: Vec::new() })
         } else if self.recognized == 0 && self.commands > 1000 {
-            Some(
-                "Game messages are decrypted but none were recognised as items, characters \
-                 or achievements.  The game version may have changed its message format."
-                    .to_string(),
-            )
+            Some(CaptureHint::NotRecognised)
         } else {
             None
         }
+    }
+}
+
+/// Why capture looks stuck, logged and shown under Packet Capture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CaptureHint {
+    /// Nothing captured on the game's ports.
+    NoTraffic { vpns: Vec<String> },
+    /// Packets captured, but none readable as game traffic.
+    Unreadable,
+    /// Game traffic captured, but not the login, which carries the key.
+    LoginMissed,
+    /// The login was seen, but nothing could be decrypted.
+    NotDecrypted { vpns: Vec<String> },
+    /// Messages decrypted, but none recognised.
+    NotRecognised,
+}
+
+impl CaptureHint {
+    /// The connected VPNs and game boosters, for the hints they may explain.
+    fn vpns_mut(&mut self) -> Option<&mut Vec<String>> {
+        match self {
+            Self::NoTraffic { vpns } | Self::NotDecrypted { vpns } => Some(vpns),
+            _ => None,
+        }
+    }
+
+    fn log_text(&self) -> String {
+        let vpns = |vpns: &[String]| {
+            if vpns.is_empty() {
+                String::new()
+            } else {
+                format!("  Connected VPNs or game boosters: {}.", vpns.join(", "))
+            }
+        };
+        match self {
+            Self::NoTraffic { vpns: names } => format!(
+                "No game traffic captured yet (UDP ports {}-{}).  If Genshin is running and \
+                 you are in game, the traffic is not reaching the capture.  A VPN or a \
+                 \"game booster\" that reroutes traffic can cause this.{}",
+                PORT_RANGE.0,
+                PORT_RANGE.1,
+                vpns(names)
+            ),
+            Self::Unreadable => "Packets are captured but none could be read as game \
+                traffic.  Please send this log to the developer."
+                .to_string(),
+            Self::LoginMissed => "Game traffic is captured, but the game's login was not.  \
+                Capture must be running BEFORE the game connects: close Genshin completely, \
+                keep capture running, then start the game again."
+                .to_string(),
+            Self::NotDecrypted { vpns: names } => format!(
+                "The game's login was seen but no game messages could be decrypted.  Look \
+                 above for \"didn't find decryption key\" (this build's keys do not match \
+                 the game version) or \"Session key dead, relaunch game\".  A VPN or game \
+                 booster can also cause this.{}",
+                vpns(names)
+            ),
+            Self::NotRecognised => "Game messages are decrypted but none were recognised as \
+                items, characters or achievements.  The game version may have changed its \
+                message format."
+                .to_string(),
+        }
+    }
+
+    /// The hint as shown under Packet Capture.
+    pub fn ui_text(&self) -> String {
+        let culprit = |vpns: &[String]| {
+            if vpns.is_empty() {
+                "a VPN or game booster (Tailscale, ExitLag...)".to_string()
+            } else {
+                vpns.join(", ")
+            }
+        };
+        match self {
+            Self::NoTraffic { vpns } => format!(
+                "No game traffic captured yet. If you're already in game, {} may be \
+                 rerouting it: turn it off, then restart the game.",
+                culprit(vpns)
+            ),
+            Self::Unreadable => "Traffic is captured but can't be read as game traffic. \
+                Please send a bug report (bug icon)."
+                .to_string(),
+            Self::LoginMissed => "The game was already logged in when capture started. \
+                Close the game completely, then start it again while Irminsul is capturing."
+                .to_string(),
+            Self::NotDecrypted { vpns } => format!(
+                "The game's login was seen, but its messages can't be decrypted. {} may be \
+                 interfering: turn it off, then restart the game. Otherwise this version of \
+                 Irminsul may not support the current game version.",
+                capitalize(&culprit(vpns))
+            ),
+            Self::NotRecognised => "Game messages are decrypted, but none were recognised. \
+                This version of Irminsul may not support the current game version."
+                .to_string(),
+        }
+    }
+}
+
+fn capitalize(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
     }
 }
 
@@ -253,6 +327,7 @@ impl Monitor {
                 _ = stats_timer.tick() => {
                     if self.capture_cancel_token.is_some() {
                         self.stats.report();
+                        self.update_hint().await;
                         self.check_rsc().await;
                     }
                 }
@@ -270,6 +345,35 @@ impl Monitor {
                 self.app_state.update_capturing_state(false, Some(error));
             }
         }
+    }
+
+    /// Log and show a hint whenever the diagnosis changes, not just the
+    /// first one: "no traffic yet" stops being true once the game starts.
+    async fn update_hint(&mut self) {
+        let Some(started) = self.stats.started else {
+            return;
+        };
+        if started.elapsed() < HINT_DELAY {
+            return;
+        }
+
+        let mut hint = self.stats.hint();
+        let kind = |hint: &Option<CaptureHint>| hint.as_ref().map(std::mem::discriminant);
+        if kind(&hint) == kind(&self.app_state.app_state.capture_hint) {
+            return;
+        }
+
+        if let Some(vpns) = hint.as_mut().and_then(CaptureHint::vpns_mut) {
+            match tokio::task::spawn_blocking(network::vpn_adapters).await {
+                Ok(Ok(found)) => *vpns = found,
+                Ok(Err(e)) => tracing::warn!("Unable to look for VPN adapters: {e:#}"),
+                Err(e) => tracing::warn!("Looking for VPN adapters failed: {e}"),
+            }
+        }
+        if let Some(hint) = &hint {
+            tracing::warn!("{}", hint.log_text());
+        }
+        self.app_state.update_capture_hint(hint);
     }
 
     /// Offer to turn off Receive Segment Coalescing once pktmon drops

@@ -68,7 +68,7 @@ The console shows:
 - At startup: the Irminsul version, whether it runs as administrator, the Windows build and the capture backend.
 - Whether capture started at all. If it couldn't start, the error is also shown in red under Packet Capture.
 - Every 10 seconds while capturing: how many packets were captured, how many game logins were seen, and how many game messages were decrypted and recognised.
-- After 30 seconds without progress: a hint about the likely cause, such as no game traffic captured, capture started after the game connected, or decryption keys that don't match the game version.
+- After 30 seconds without progress: a hint about the likely cause, such as no game traffic captured, capture started after the game connected, or decryption keys that don't match the game version. The hint is also shown under Packet Capture, naming any connected VPN or game booster (Tailscale, ExitLag, WireGuard...) when one may be rerouting or interfering with the game's traffic.
 
 Everything shown in the console is also written to the log file (Bug Report → Open log directory), except some lower-level detail.
 

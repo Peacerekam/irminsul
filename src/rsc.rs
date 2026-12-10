@@ -86,16 +86,13 @@ pub use platform::{active_adapters, disable, restore_if_needed};
 #[cfg(windows)]
 mod platform {
     use std::fs;
-    use std::os::windows::process::CommandExt;
     use std::path::PathBuf;
-    use std::process::Command;
 
     use anyhow::{Context, Result, bail};
 
     use super::Adapter;
     use crate::APP_ID;
-
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    use crate::network::powershell;
 
     /// Environment variable passing adapters to the PowerShell scripts as
     /// JSON, so their names need no quoting.
@@ -114,7 +111,7 @@ mod platform {
                      Select-Object Name, IPv4Enabled, IPv6Enabled)
              }
              ConvertTo-Json -InputObject $active -Compress",
-            None,
+            &[],
         )?;
         serde_json::from_str(&output)
             .with_context(|| format!("Unexpected adapter list from PowerShell: {output}"))
@@ -145,7 +142,7 @@ mod platform {
              foreach ($a in ($env:IRMINSUL_RSC_ADAPTERS | ConvertFrom-Json)) {
                  Disable-NetAdapterRsc -Name $a.Name -Confirm:$false
              }",
-            Some(&adapters),
+            &[(ADAPTERS_ENV, &serde_json::to_string(&adapters)?)],
         );
         if let Err(e) = result {
             // Some may have been turned off before the failure.
@@ -176,6 +173,9 @@ mod platform {
             return;
         }
         let adapters = read_marker(&marker);
+        let Ok(json) = serde_json::to_string(&adapters) else {
+            return;
+        };
 
         // Only the IP versions that were on; both at once when both were,
         // as each change restarts the adapter.
@@ -190,7 +190,7 @@ mod platform {
                      Enable-NetAdapterRsc -Name $a.Name -IPv6 -Confirm:$false
                  }
              }",
-            Some(&adapters),
+            &[(ADAPTERS_ENV, &json)],
         );
         match result {
             Ok(_) => {
@@ -220,40 +220,6 @@ mod platform {
             tracing::warn!("Unreadable {}: {e}", marker.display());
             Vec::new()
         })
-    }
-
-    /// Run a Windows PowerShell script without flashing a console window,
-    /// with `adapters` passed in [`ADAPTERS_ENV`].
-    fn powershell(script: &str, adapters: Option<&[Adapter]>) -> Result<String> {
-        let system_root = std::env::var_os("SystemRoot").unwrap_or("C:\\Windows".into());
-        let exe =
-            PathBuf::from(system_root).join("System32\\WindowsPowerShell\\v1.0\\powershell.exe");
-        // UTF-8 output, so adapter names in other languages survive.
-        let script = format!("[Console]::OutputEncoding = [Text.Encoding]::UTF8\n{script}");
-
-        let mut command = Command::new(&exe);
-        command
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-            ])
-            .args(["-Command", &script])
-            .creation_flags(CREATE_NO_WINDOW);
-        if let Some(adapters) = adapters {
-            command.env(ADAPTERS_ENV, serde_json::to_string(adapters)?);
-        }
-        let output = command
-            .output()
-            .with_context(|| format!("Unable to run {}", exe.display()))?;
-
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            bail!("PowerShell failed ({}): {}", output.status, stderr.trim());
-        }
-        Ok(stdout)
     }
 }
 

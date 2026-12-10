@@ -21,6 +21,7 @@ mod capture;
 mod debug_console;
 mod good;
 mod monitor;
+mod network;
 mod player_data;
 mod rsc;
 mod signing;
@@ -96,6 +97,8 @@ pub struct AppState {
     capturing: bool,
     /// Why the last capture stopped on its own, shown under Packet Capture.
     capture_error: Option<String>,
+    /// Why capture looks stuck, shown under Packet Capture.
+    capture_hint: Option<monitor::CaptureHint>,
     updated: DataUpdated,
     rsc: RscNotice,
 }
@@ -124,6 +127,7 @@ impl AppState {
             state: State::Starting,
             capturing: false,
             capture_error: None,
+            capture_hint: None,
             updated: DataUpdated::new(),
             rsc: RscNotice::None,
         }

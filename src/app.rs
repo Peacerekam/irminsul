@@ -596,6 +596,13 @@ impl IrminsulApp {
         if let Some(error) = &app_state.capture_error {
             ui.label(RichText::new(error).color(Color32::from_hex("#e04040").unwrap()));
         }
+        // The RSC notice is the more specific diagnosis: lost packets also
+        // look like a missed login or undecryptable messages.
+        if let Some(hint) = &app_state.capture_hint
+            && app_state.rsc == RscNotice::None
+        {
+            ui.label(RichText::new(hint.ui_text()).color(Color32::from_hex("#e0a040").unwrap()));
+        }
         self.rsc_ui(ui, &app_state.rsc);
     }
 
