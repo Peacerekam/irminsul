@@ -776,7 +776,7 @@ mod tests {
         );
     }
 
-    /// Exports from real packets dumped by "Log raw packets" (7.2 command IDs).
+    /// Exports from real packets dumped by "Log raw packets" (7.3 command IDs).
     /// `STYGIAN_LOG_DIR=<packet_log dir> STYGIAN_EXPORT_OUT=<file.json>
     ///  cargo test real_export -- --ignored --nocapture`
     #[test]
@@ -788,15 +788,15 @@ mod tests {
             anime_game_data::AnimeGameData::new_from_reader(GzDecoder::new(DATABASE)).unwrap();
         let mut player_data = PlayerData::new(game_data);
 
-        let items = strip_head(&latest(&dir, 20892), |d| {
+        let items = strip_head(&latest(&dir, 28546), |d| {
             auto_artifactarium::matches_items_all_data_notify(d).filter(|i| i.len() > 100)
         });
-        let avatars = strip_head(&latest(&dir, 20143), |d| {
+        let avatars = strip_head(&latest(&dir, 3249), |d| {
             auto_artifactarium::matches_avatars_all_data_notify(d).filter(|a| a.len() > 10)
         });
         player_data.process_items(&items);
         player_data.process_characters(&avatars);
-        match parse_stygian_packet(&latest(&dir, 21538)) {
+        match parse_stygian_packet(&latest(&dir, 77)) {
             Some(StygianPacket::Own(history)) => player_data.process_stygian(history),
             other => panic!("expected the player's own history, got {other:?}"),
         }

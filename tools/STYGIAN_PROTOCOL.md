@@ -4,12 +4,17 @@ Reverse-engineered from a capture on game version 7.2 (2026-12-04) and checked
 against the in-game "Battle Records Review" screen. All 13 records decoded and
 their battle times sum to the totals shown in-game.
 
-## Commands (7.2; IDs change every patch)
+Updated for 7.3 (2026-12-24). That patch renumbered the fields *inside* the
+records as well, so the parser now has one `Layout` table per game version in
+`src/stygian.rs`. The sections below describe 7.2 unless marked otherwise; see
+[Field numbers by version](#field-numbers-by-version) for 7.3.
 
-| Direction | Command ID | Size | Meaning |
-|---|---|---|---|
-| client → server | `4986` | 0 bytes | request, sent when the history screen is opened |
-| server → client | `21538` | ~20 KB | full history: all solo cycles, co-op records, current cycle builds |
+## Commands (IDs change every patch)
+
+| Direction | 7.2 ID | 7.3 ID | Size | Meaning |
+|---|---|---|---|---|
+| client → server | `4986` | not looked up | 0 bytes | request, sent when the history screen is opened |
+| server → client | `21538` | `77` | ~20 KB | full history: all solo cycles, co-op records, current cycle builds |
 
 The history is only sent when the player opens the screen, not at login.
 Clicking between cycles in the UI sends nothing further.
@@ -39,10 +44,10 @@ Irminsul's `proto_data` is the packet head followed by the body, so field 6
 (`sent_ms`) and similar head fields appear next to the body fields when it's
 parsed as one message.
 
-## Body layout
+## Body layout (7.2)
 
-Field numbers marked † are the outer wrapper and are expected to move between
-patches (upstream `auto-artifactarium` history shows only outer fields move).
+The field marked † is the outer wrapper. It moves between patches, and the
+parser finds it by content. The numbers inside it can move too, as in 7.3.
 
 ```
 Body
@@ -88,6 +93,58 @@ Member
   1: avatar_id   2: level   3: costume_id (optional)   4: constellation (omitted = 0)
   5: element (1 Pyro, 2 Hydro, 3 Dendro, 4 Electro, 5 Cryo, 7 Anemo, 8 Geo)
 ```
+
+## Field numbers by version
+
+| Message | Field | 7.2 | 7.3 |
+|---|---|---|---|
+| Body | StygianData | 9 | 5 |
+| StygianData | co-op records | 3 | 4 |
+| StygianData | current cycle builds | 4 | 3 |
+| StygianData | current schedule_id | 12 | 15 |
+| StygianData | solo records | 13 | 8 |
+| StygianData | eminence | 15 | 12 |
+| Record | players | 7 | 5 |
+| Record | battles | 10 | 11 |
+| Record | schedule_id | 11 | 14 |
+| Record | difficulty | 15 | 10 |
+| Record | clear time | 6 | 9 |
+| Player | uid | 13 | 6 |
+| Player | nickname | 11 | 2 |
+| Battle | battlefield index | 15 | 4 |
+| Battle | battle time | 3 | 7 |
+| Battle | best | 4 | 6 |
+| Battle | teams | 9 | 12 |
+| Battle | gear GUIDs | 13 | 11 |
+| Best | strongest strike avatar_id | 3 | 8 |
+| Best | strongest strike | 12 | 5 |
+| Best | highest total avatar_id | 8 | 9 |
+| Best | highest total damage | 10 | 1 |
+| Team | members | 6 | 2 |
+| Team | uid | 13 | 11 |
+| Eminence | entries | 1 | 10 |
+| Eminence | schedule_id | 13 | 12 |
+| Eminence entry | avatar_id | 8 | 11 |
+| CurrentCycleBuilds | battlefields | 12 | 7 |
+| CurrentCycleBuilds | schedule_id | 4 | 8 |
+| CurrentCycleBuilds battlefield | builds | 3 | 13 |
+
+`Member` and the character builds kept their numbers.
+
+The 7.3 numbers were checked by decoding the same account's 7.2 and 7.3
+captures: all 13 solo records, 3 co-op records and 13 Eminence lists present in
+both are identical. Friends' records have not been captured on 7.3 yet.
+
+### When a patch breaks it again
+
+1. Turn on "Log raw packets", open Battle Records Review, and look for a
+   ~20 KB packet logged at that moment that is full of avatar and schedule IDs.
+   Closed cycles don't change, so an old capture has the same values.
+2. Match the fields by value against an old capture and add a `Layout`.
+   Strongest strike and highest total are both avatar IDs and usually equal;
+   use a battle where they differ (schedules 5269006 and 5269013 here) to tell
+   them apart.
+3. Run the `real_packet` test on both captures and diff the output.
 
 ## Not in the packet
 
