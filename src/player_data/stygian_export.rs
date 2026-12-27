@@ -34,6 +34,10 @@ struct Export {
     signing_key_id: Option<u32>,
     solo: Vec<ExportRecord>,
     coop: Vec<ExportRecord>,
+    /// Every character the player owns, oldest first.  Absent if the
+    /// character list wasn't captured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    characters: Option<Vec<OwnedCharacter>>,
     /// A signed copy of everything above, for backends.  Absent in builds
     /// without a signing key.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -72,6 +76,15 @@ struct ExportRecord {
 struct EminenceCharacter {
     key: Option<String>,
     avatar_id: u32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OwnedCharacter {
+    key: Option<String>,
+    avatar_id: u32,
+    /// When the player got their first copy (UTC).
+    obtained_at: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -266,12 +279,31 @@ impl PlayerData {
                 .iter()
                 .map(|r| self.export_record(r, None, None, &items))
                 .collect(),
+            characters: self.export_owned_characters(),
             signed: None,
         };
         if let Some(signer) = signer {
             export.signed = Some(sign_export(&export, signer)?);
         }
         Ok(serde_json::to_string_pretty(&export)?)
+    }
+
+    fn export_owned_characters(&self) -> Option<Vec<OwnedCharacter>> {
+        if self.characters.is_empty() {
+            return None;
+        }
+        let mut characters: Vec<_> = self.owned_characters().collect();
+        characters.sort_by_key(|c| (c.born_time, c.avatar_id));
+        Some(
+            characters
+                .into_iter()
+                .map(|c| OwnedCharacter {
+                    key: self.character_key(c.avatar_id, None),
+                    avatar_id: c.avatar_id,
+                    obtained_at: timestamp_ms(u64::from(c.born_time) * 1000),
+                })
+                .collect(),
+        )
     }
 
     fn export_record(
@@ -713,6 +745,35 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert!(value.get("signed").is_none());
         assert!(value.get("signingKeyId").is_none());
+    }
+
+    #[test]
+    fn owned_characters_with_join_dates() {
+        let avatar = |avatar_id, avatar_type, born_time| crate::player_data::AvatarInfo {
+            avatar_id,
+            avatar_type,
+            born_time,
+            ..Default::default()
+        };
+        let export = |player_data: &PlayerData| -> serde_json::Value {
+            serde_json::from_str(&player_data.export_stygian_signed(None).unwrap()).unwrap()
+        };
+        let mut player_data = test_player_data();
+        player_data.process_stygian(test_history());
+        assert!(export(&player_data).get("characters").is_none());
+
+        player_data.process_characters(&[
+            avatar(10000046, 1, 1_635_881_110),
+            avatar(10000089, 3, 1_600_000_000), // not the player's own copy
+            avatar(10000007, 1, 1_601_481_150),
+        ]);
+        assert_eq!(
+            export(&player_data)["characters"],
+            serde_json::json!([
+                { "key": "Traveler", "avatarId": 10000007, "obtainedAt": "2020-09-30T15:52:30Z" },
+                { "key": "HuTao", "avatarId": 10000046, "obtainedAt": "2021-11-02T19:25:10Z" },
+            ])
+        );
     }
 
     /// Exports from real packets dumped by "Log raw packets" (7.2 command IDs).

@@ -21,6 +21,7 @@ extract it and sign anything. Keep validating the data on the server too.
   "signingKeyId": 1,
   "solo": [ ... ],
   "coop": [ ... ],
+  "characters": [ { "key": "HuTao", "avatarId": 10000046, "obtainedAt": "2021-11-02T19:25:10Z" }, ... ],
   "signed": {
     "keyId": 1,
     "payload": "<base64>",

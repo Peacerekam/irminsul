@@ -111,10 +111,8 @@ impl PlayerData {
         Ok(json)
     }
 
-    pub fn export_genshin_optimizer_characters(
-        &self,
-        settings: &ExportSettings,
-    ) -> Vec<good::Character> {
+    /// The player's own characters, without trial copies and TPS avatars.
+    fn owned_characters(&self) -> impl Iterator<Item = &AvatarInfo> {
         // TPS avatars are not normal characters and are excluded from export.
         let tps_avatar_ids: Vec<u32> = [
             self.game_data.get_tps_avatar_id_female(),
@@ -124,13 +122,17 @@ impl PlayerData {
         .filter_map(Result::ok)
         .collect();
 
-        self.characters
-            .iter()
-            .filter_map(|character| {
-                if character.avatar_type != 1 || tps_avatar_ids.contains(&character.avatar_id) {
-                    return None;
-                }
+        self.characters.iter().filter(move |character| {
+            character.avatar_type == 1 && !tps_avatar_ids.contains(&character.avatar_id)
+        })
+    }
 
+    pub fn export_genshin_optimizer_characters(
+        &self,
+        settings: &ExportSettings,
+    ) -> Vec<good::Character> {
+        self.owned_characters()
+            .filter_map(|character| {
                 let name = self.game_data.get_character(character.avatar_id).ok()?;
                 let level = character.prop_map.get(&4001).map(|prop| prop.val as u32)?;
                 let ascension = character.prop_map.get(&1002).map(|prop| prop.val as u32)?;

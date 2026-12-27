@@ -17,6 +17,7 @@ A JSON file with every solo cycle and co-op record the game sends:
 - **Gear** (weapon and artifacts) for every solo battle, in the same format as the GOOD export:
   - **Current cycle:** exact gear and talent levels from the game's own snapshot, with the stats the items had at the time.
   - **Older cycles:** the game only stores the team's gear as one unsorted list, so each item is tied to a character either because that character is wearing it now (`"attribution": "equipped"`) or because it is the only possible match (`"deduced"`). Gear that can't be tied to one character is listed under the battle's `unassignedGear`. Items you no longer own are counted in `missingGearCount`.
+- **Characters** (`characters`): every character you own, with the date you got the first copy (`obtainedAt`, in UTC). The list is read at login, so log in again to include a character you just pulled.
 
 Boss names and cycle month labels aren't in the game's data, so cycles are identified by `scheduleId`.
 
