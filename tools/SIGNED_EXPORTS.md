@@ -106,6 +106,10 @@ Python with the `cryptography` package, use
 3. Distribute `target\release\irminsul.exe`. Builds made without
    `IRMINSUL_SIGNING_KEY` work normally but produce unsigned exports.
 
+**GitHub releases:** the "Create Release" workflow signs its builds with the
+repository secret `IRMINSUL_SIGNING_KEY`, and stops if it isn't set. The key ID
+comes from the optional repository variable `IRMINSUL_SIGNING_KEY_ID`.
+
 The key is stored in the program XORed with a random mask, so it doesn't
 show up in a plain search of the file. That only deters casual inspection.
 
