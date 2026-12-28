@@ -201,6 +201,14 @@ jobs:
   create-release:
     runs-on: ubuntu-latest
     needs: [prepare, build-windows, build-linux, build-macos]
+    # macOS is optional: GitHub sometimes has no macOS runner available, which
+    # shouldn't hold back the other platforms.  The release then goes out
+    # without the macOS binary.
+    if: >-
+      ${{ !cancelled()
+      && needs.prepare.result == 'success'
+      && needs.build-windows.result == 'success'
+      && needs.build-linux.result == 'success' }}
     permissions:
       contents: write
     steps:
