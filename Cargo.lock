@@ -447,20 +447,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "async-watcher"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "74775c968d086c9d1fcf647270d79a469762dad4df4fc180f4511bea9dbba0cb"
-dependencies = [
- "async-trait",
- "notify",
- "serde",
- "thiserror 1.0.69",
- "tokio",
- "tracing",
-]
-
-[[package]]
 name = "atomic-waker"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2340,7 +2326,6 @@ dependencies = [
  "anime-game-data",
  "anyhow",
  "async-trait",
- "async-watcher",
  "auto-artifactarium",
  "base64",
  "caps",

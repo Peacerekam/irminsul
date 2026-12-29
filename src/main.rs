@@ -23,6 +23,7 @@ mod good;
 mod monitor;
 mod network;
 mod player_data;
+mod redact;
 mod rsc;
 mod signing;
 mod stygian;
@@ -63,6 +64,7 @@ pub enum Message {
     StopCapture,
     ExportGenshinOptimizer(ExportSettings, oneshot::Sender<Result<String>>),
     ExportStygian(oneshot::Sender<Result<String>>),
+    GetWishUrl(oneshot::Sender<Result<String>>),
     DisableRsc,
 }
 
@@ -359,7 +361,8 @@ fn tracing_init() -> Result<(
         .rotation(Rotation::DAILY)
         .max_log_files(7)
         .build(log_dir()?)?;
-    let (non_blocking_appender, file_guard) = tracing_appender::non_blocking(appender);
+    let (non_blocking_appender, file_guard) =
+        tracing_appender::non_blocking(redact::RedactKeys(appender));
 
     // Each output has its own filter: the log file's level is set from Power
     // Tools, while the console always shows the capture diagnostics.
@@ -371,7 +374,7 @@ fn tracing_init() -> Result<(
         .with_filter(file_filter);
 
     let (console_writer, console_guard) =
-        tracing_appender::non_blocking(debug_console::ConsoleWriter);
+        tracing_appender::non_blocking(redact::RedactKeys(debug_console::ConsoleWriter));
     let console_filter = EnvFilter::new(debug_console::CONSOLE_FILTER)
         .and(filter_fn(|_| debug_console::is_enabled()));
     let console_layer = tracing_subscriber::fmt::layer()

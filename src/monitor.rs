@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 use crate::capture::{BackendType, CaptureError, PORT_RANGE, create_capture};
 use crate::player_data::PlayerData;
 use crate::stygian::{StygianPacket, matches_stygian_packet};
-use crate::{APP_ID, AppState, DataUpdated, Message, RscNotice, State, network, rsc};
+use crate::{APP_ID, AppState, DataUpdated, Message, RscNotice, State, network, rsc, wish};
 
 struct AppStateManager {
     app_state: AppState,
@@ -483,6 +483,12 @@ impl Monitor {
             }
             Message::ExportStygian(reply_tx) => {
                 let _ = reply_tx.send(self.player_data.export_stygian());
+            }
+            Message::GetWishUrl(reply_tx) => {
+                // In its own task, so a slow reply doesn't hold up packets.
+                tokio::spawn(async move {
+                    let _ = reply_tx.send(wish::find_working_url().await);
+                });
             }
             Message::DisableRsc => self.disable_rsc().await,
             _ => (),

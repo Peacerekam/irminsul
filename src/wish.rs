@@ -1,163 +1,46 @@
 // Set-ExecutionPolicy Bypass -Scope Process -Force; [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072; iex "&{$((New-Object System.Net.WebClient).DownloadString('https://gist.github.com/MadeBaruna/1d75c1d37d19eca71591ec8a31178235/raw/getlink.ps1'))} global"
 
+//! Finds the wish history link the game leaves in its web cache.
+//!
+//! Nothing here runs on its own: the game's files are read, and the link is
+//! checked with HoYoverse's server, only when the user asks for the link.
+//!
+//! The link contains a temporary key to the user's wish history, so neither
+//! log it nor include it in errors.
+
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use anyhow::{Context, Result, anyhow};
-// RecommendedWatcher is ReadDirectoryChangesWatcher on Windows, and INotifyWatcher on Linux
-use async_watcher::notify::{RecommendedWatcher, RecursiveMode};
-use async_watcher::{AsyncDebouncer, DebouncedEvent};
+use anyhow::{Context, Result, anyhow, bail};
 use regex::Regex;
 use reqwest::Url;
 use serde::Deserialize;
 use tokio::fs;
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::sync::{mpsc, watch};
 
-pub struct Wish {
-    url_tx: watch::Sender<Option<String>>,
-    output_log_path: PathBuf,
-    web_cache_path: Option<PathBuf>,
-    debouncer: AsyncDebouncer<RecommendedWatcher>,
-    file_events: mpsc::Receiver<Result<Vec<DebouncedEvent>, Vec<async_watcher::notify::Error>>>,
-    prev_url: String,
-}
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
-impl Wish {
-    pub async fn new(url_tx: watch::Sender<Option<String>>) -> Result<Self> {
-        let output_log_path = output_log_path()?;
-        let (debouncer, file_events) =
-            AsyncDebouncer::new_with_channel(Duration::from_secs(1), Some(Duration::from_secs(1)))
-                .await?;
-        Ok(Self {
-            url_tx,
-            output_log_path,
-            web_cache_path: None,
-            debouncer,
-            file_events,
-            prev_url: String::new(),
-        })
-    }
+/// `retcode` for a link whose key has expired.
+const RETCODE_AUTHKEY_TIMEOUT: i32 = -101;
 
-    pub async fn monitor(&mut self) -> Result<()> {
-        let output_log_path = output_log_path()?;
+/// Find the most recent wish history link and check that it still works.
+pub async fn find_working_url() -> Result<String> {
+    let data_dir = get_data_dir(&output_log_path()?).await?;
+    let mut cache_path = get_web_cache_dir(data_dir).await?;
+    cache_path.push("Cache/Cache_Data/data_2");
 
-        self.debouncer
-            .watcher()
-            .watch(&output_log_path, RecursiveMode::NonRecursive)?;
+    let data = fs::read(&cache_path)
+        .await
+        .with_context(|| format!("could not open file {cache_path:?}"))?;
+    let url = last_wish_url(&String::from_utf8_lossy(&data))?.ok_or_else(|| {
+        anyhow!("No wish history link found. Open Wish History in game, then try again.")
+    })?;
 
-        if let Err(e) = self.handle_log_update().await {
-            tracing::info!("handle log didn't find web cache dir: {e}");
-        }
+    validate_url(&url).await?;
+    tracing::info!("found a working wish history link");
 
-        while let Some(Ok(events)) = self.file_events.recv().await {
-            for event in events {
-                if event.path == output_log_path {
-                    if let Err(e) = self.handle_log_update().await {
-                        tracing::info!("handle log didn't find web cache dir: {e}");
-                    }
-                } else if let Some(web_cache_dir) = &self.web_cache_path
-                    && &event.path == web_cache_dir
-                {
-                    if let Err(e) = self.handle_web_cache_dir_update().await {
-                        tracing::info!("no url found in web cache dir: {e}");
-                    }
-                }
-            }
-        }
-
-        Ok(())
-    }
-
-    async fn handle_log_update(&mut self) -> Result<()> {
-        tracing::debug!("output log path changed");
-
-        let web_cache_path = self.get_web_cache_path().await?;
-
-        // Unwatch the old path if we were previously watching to avoid leaking
-        // watchers.
-        if let Some(old_cache_path) = self.web_cache_path.take() {
-            tracing::debug!("unwatching old cache dir {old_cache_path:?}");
-            let _ = self.debouncer.watcher().unwatch(&old_cache_path);
-        }
-
-        tracing::debug!("watching new cache dir {web_cache_path:?}");
-        self.web_cache_path = Some(web_cache_path.clone());
-
-        let _ = self
-            .debouncer
-            .watcher()
-            .watch(&web_cache_path, RecursiveMode::NonRecursive);
-
-        if let Err(e) = self.handle_web_cache_dir_update().await {
-            tracing::info!("no url found in web cache dir: {e}");
-        }
-
-        Ok(())
-    }
-
-    async fn get_web_cache_path(&self) -> Result<PathBuf> {
-        let data_dir = self.get_data_dir().await?;
-        let mut web_cache_path = get_web_cache_dir(data_dir).await?;
-
-        web_cache_path.push("Cache/Cache_Data/data_2");
-
-        Ok(web_cache_path)
-    }
-
-    async fn get_data_dir(&self) -> Result<PathBuf> {
-        let output_log_path = &self.output_log_path;
-        let file = fs::File::open(output_log_path)
-            .await
-            .with_context(|| format!("could not open {output_log_path:?}"))?;
-        let reader = BufReader::new(file);
-        let mut lines = reader.lines();
-
-        let game_data_re = Regex::new(r"(?m).:[/\\].+(GenshinImpact_Data|YuanShen_Data)")?;
-        while let Some(line) = lines.next_line().await? {
-            if let Some(game_data_path) = game_data_re.captures_iter(&line).next()
-                && let Some(game_data_path) = game_data_path.get(0)
-            {
-                return Ok(game_data_path.as_str().into());
-            }
-        }
-
-        Err(anyhow!("Can't find game data path in {output_log_path:?}"))
-    }
-
-    async fn handle_web_cache_dir_update(&mut self) -> Result<()> {
-        tracing::info!("handling web cache dir update");
-        let Some(data_path) = &mut self.web_cache_path else {
-            return Ok(());
-        };
-
-        let data = fs::read(&data_path)
-            .await
-            .with_context(|| format!("could not open file {data_path:?}"))?;
-        let strings = String::from_utf8_lossy(&data);
-
-        let url_re = Regex::new("(https.+?webview_gacha.+?game_biz=)")?;
-
-        let url = url_re
-            .captures_iter(&strings)
-            .filter_map(|c| c.get(0).map(|s| s.as_str().to_string()))
-            .last()
-            .ok_or_else(|| anyhow!("Can't find URL in {data_path:?}"))?;
-
-        // Don't attempt to validate the same URL more than once.
-        if url == self.prev_url {
-            return Ok(());
-        }
-
-        validate_url(&url).await?;
-
-        tracing::info!("found {url}");
-        self.prev_url = url.to_string();
-        let _ = self.url_tx.send(Some(url));
-
-        Ok(())
-    }
+    Ok(url)
 }
 
 fn output_log_path() -> Result<PathBuf> {
@@ -167,6 +50,24 @@ fn output_log_path() -> Result<PathBuf> {
     output_log_path.push("AppData/LocalLow/miHoYo/Genshin Impact/output_log.txt");
 
     Ok(output_log_path)
+}
+
+/// The game's data directory, as mentioned in its log.
+async fn get_data_dir(output_log_path: &Path) -> Result<PathBuf> {
+    let file = fs::File::open(output_log_path)
+        .await
+        .with_context(|| format!("could not open {output_log_path:?}"))?;
+    let reader = BufReader::new(file);
+    let mut lines = reader.lines();
+
+    let game_data_re = Regex::new(r"(?m).:[/\\].+(GenshinImpact_Data|YuanShen_Data)")?;
+    while let Some(line) = lines.next_line().await? {
+        if let Some(game_data_path) = game_data_re.find(&line) {
+            return Ok(game_data_path.as_str().into());
+        }
+    }
+
+    Err(anyhow!("Can't find game data path in {output_log_path:?}"))
 }
 
 async fn get_web_cache_dir(data_dir: PathBuf) -> Result<PathBuf> {
@@ -192,6 +93,16 @@ async fn get_web_cache_dir(data_dir: PathBuf) -> Result<PathBuf> {
         .ok_or_else(|| anyhow!("Unable to find directory in {web_caches:?}"))
 }
 
+/// The last wish history link in the web cache's contents.
+fn last_wish_url(cache: &str) -> Result<Option<String>> {
+    let url_re = Regex::new("(https.+?webview_gacha.+?game_biz=)")?;
+
+    Ok(url_re
+        .find_iter(cache)
+        .last()
+        .map(|url| url.as_str().to_string()))
+}
+
 async fn validate_url(url: &str) -> Result<()> {
     let url = Url::parse_with_params(
         url,
@@ -208,10 +119,80 @@ async fn validate_url(url: &str) -> Result<()> {
         retcode: i32,
     }
 
-    let response: Response = reqwest::get(url).await?.error_for_status()?.json().await?;
-    if response.retcode != 0 {
-        return Err(anyhow!("error code: {}", response.retcode));
+    // reqwest's errors include the URL, and with it the key.
+    let response: Response = async {
+        reqwest::Client::builder()
+            .timeout(REQUEST_TIMEOUT)
+            .build()?
+            .get(url)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await
+    }
+    .await
+    .map_err(|e| anyhow!("Unable to check the wish history link: {}", e.without_url()))?;
+
+    check_retcode(response.retcode)
+}
+
+fn check_retcode(retcode: i32) -> Result<()> {
+    match retcode {
+        0 => Ok(()),
+        RETCODE_AUTHKEY_TIMEOUT => {
+            bail!("The wish history link has expired. Open Wish History in game, then try again.")
+        }
+        _ => bail!("The wish history link doesn't work (error code {retcode})"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picks_the_last_wish_url() {
+        let cache = "\0\u{1}https://example.invalid/log?authkey_ver=1&auth_appid=webview_gacha\
+                     &authkey=old&game_biz=hk4e_global\0\0\n\
+                     junk\0https://example.invalid/log?authkey_ver=1&auth_appid=webview_gacha\
+                     &authkey=new&game_biz=hk4e_global\0junk";
+        assert_eq!(
+            last_wish_url(cache).unwrap().as_deref(),
+            Some(
+                "https://example.invalid/log?authkey_ver=1&auth_appid=webview_gacha\
+                 &authkey=new&game_biz="
+            )
+        );
     }
 
-    Ok(())
+    #[test]
+    fn no_wish_url_in_other_links() {
+        let cache = "\0https://example.invalid/event?game_biz=hk4e_global\0";
+        assert_eq!(last_wish_url(cache).unwrap(), None);
+    }
+
+    #[test]
+    fn explains_an_expired_link() {
+        check_retcode(0).unwrap();
+        let expired = check_retcode(-101).unwrap_err().to_string();
+        assert!(expired.contains("expired"), "{expired}");
+        let other = check_retcode(-100).unwrap_err().to_string();
+        assert!(other.contains("-100"), "{other}");
+    }
+
+    /// Errors are shown and logged, so they must not contain the key.
+    #[tokio::test]
+    async fn request_errors_hide_the_key() {
+        // Bind a port and release it, so that nothing is listening there.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let url = format!("http://127.0.0.1:{port}/log?authkey=secret&game_biz=");
+
+        let error = validate_url(&url).await.unwrap_err();
+        assert!(!format!("{error:#} {error:?}").contains("secret"));
+    }
 }

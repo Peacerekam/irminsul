@@ -21,7 +21,7 @@ use crate::player_data::ExportSettings;
 use crate::update::check_for_app_update;
 use crate::{
     AppState, ConfirmationType, Message, ReloadHandle, RscNotice, State, TracingLevel, admin,
-    capture, debug_console, log_environment, open_log_dir, wish,
+    capture, debug_console, log_environment, open_log_dir,
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -73,7 +73,6 @@ enum OptimizerExportTarget {
 pub struct IrminsulApp {
     ui_message_tx: mpsc::UnboundedSender<Message>,
     state_rx: watch::Receiver<AppState>,
-    wish_url_rx: watch::Receiver<Option<String>>,
     log_packets_tx: watch::Sender<bool>,
     tracing_reload_handle: ReloadHandle,
 
@@ -94,6 +93,8 @@ pub struct IrminsulApp {
     stygian_save_dialog: Option<FileDialog>,
     stygian_save_path: Option<PathBuf>,
     stygian_export_target: OptimizerExportTarget,
+
+    wish_url_rx: Option<oneshot::Receiver<Result<String>>>,
 
     restarting: bool,
 
@@ -123,16 +124,11 @@ fn start_async_runtime(
     egui_ctx: Context,
     log_packets_rx: watch::Receiver<bool>,
     capture_backend: capture::BackendType,
-) -> (
-    mpsc::UnboundedSender<Message>,
-    watch::Receiver<AppState>,
-    watch::Receiver<Option<String>>,
-) {
+) -> (mpsc::UnboundedSender<Message>, watch::Receiver<AppState>) {
     tracing::info!("starting tokio async");
     let (ui_message_tx, mut ui_message_rx) = mpsc::unbounded_channel::<Message>();
 
     let (state_tx, state_rx) = watch::channel(AppState::new());
-    let (wish_url_tx, wish_url_rx) = watch::channel(None);
     let mut updater_state_rx = state_rx.clone();
     let updater_ctx = egui_ctx.clone();
     thread::spawn(move || {
@@ -144,18 +140,6 @@ fn start_async_runtime(
             if let Err(e) = check_for_app_update(&state_tx, &mut ui_message_rx).await {
                 tracing::error!("error checking for update: {e}");
             }
-
-            // Check for wish URL
-            tokio::spawn(async move {
-                let Ok(mut wish) = wish::Wish::new(wish_url_tx).await else {
-                    tracing::error!("Failed to create new wish monitor");
-                    return;
-                };
-
-                if let Err(e) = wish.monitor().await {
-                    tracing::error!("Error monitoring for wishes: {e}");
-                }
-            });
 
             // Notify egui of state changes.
             tokio::spawn(async move {
@@ -183,7 +167,7 @@ fn start_async_runtime(
         });
     });
     tracing::info!("started tokio");
-    (ui_message_tx, state_rx, wish_url_rx)
+    (ui_message_tx, state_rx)
 }
 
 impl IrminsulApp {
@@ -209,7 +193,7 @@ impl IrminsulApp {
             }
         }
         let (log_packets_tx, log_packets_rx) = watch::channel(saved_state.log_raw_packets);
-        let (ui_message_tx, state_rx, wish_url_rx) =
+        let (ui_message_tx, state_rx) =
             start_async_runtime(cc.egui_ctx.clone(), log_packets_rx, capture_backend);
 
         if saved_state.auto_start_capture {
@@ -238,10 +222,10 @@ impl IrminsulApp {
             stygian_save_dialog: None,
             stygian_save_path: None,
             stygian_export_target: OptimizerExportTarget::None,
+            wish_url_rx: None,
             restarting: false,
             capture_backend,
             state_rx,
-            wish_url_rx,
         }
     }
 }
@@ -859,31 +843,48 @@ impl IrminsulApp {
     }
 
     fn wish_ui(&mut self, ui: &mut egui::Ui) {
-        self.optimizer_handle_export(ui).toast_error(self);
+        self.wish_handle_url(ui).toast_error(self);
 
-        let wish_url = self.wish_url_rx.borrow_and_update().clone();
         ui.vertical(|ui| {
             egui::Sides::new().show(
                 ui,
                 |ui| {
                     Self::section_header(ui, "Wish History");
                     ui.label(egui_material_icons::icons::ICON_HELP)
-                        .on_hover_text("Click the Copy icon to copy the wish URL to the clipboard.  Paste this into paimon.moe using the Manual auto-import method.");
+                        .on_hover_text("Open Wish History in game, then click the Copy icon to get the wish URL and copy it to the clipboard.  Irminsul checks with HoYoverse's server that the URL works.  Paste it into paimon.moe using the Manual auto-import method.");
                 },
                 |ui| {
-                    ui.add_enabled_ui(wish_url.is_some(), |ui| {
-                        if ui
-                            .button(egui_material_icons::icons::ICON_CONTENT_PASTE_GO)
-                            .clicked()
-                        {
-                            if let Some(url) = wish_url {
-                                ui.ctx().copy_text(url);
-                            }
-                        }
-                    });
+                    if self.wish_url_rx.is_some() {
+                        // Also keeps the UI repainting until the reply arrives.
+                        ui.spinner();
+                    } else if ui
+                        .button(egui_material_icons::icons::ICON_CONTENT_PASTE_GO)
+                        .clicked()
+                    {
+                        let (tx, rx) = oneshot::channel();
+                        let _ = self.ui_message_tx.send(Message::GetWishUrl(tx));
+                        self.wish_url_rx = Some(rx);
+                    }
                 },
             );
         });
+    }
+
+    /// Copy the requested wish URL once it arrives.  Unlike exports this can
+    /// take a while, as it involves a web request, so don't block on it.
+    fn wish_handle_url(&mut self, ui: &mut egui::Ui) -> Result<()> {
+        let Some(rx) = &mut self.wish_url_rx else {
+            return Ok(());
+        };
+        let reply = match rx.try_recv() {
+            Err(oneshot::error::TryRecvError::Empty) => return Ok(()),
+            reply => reply,
+        };
+        self.wish_url_rx = None;
+
+        ui.ctx().copy_text(reply??);
+        self.toasts.info("Wish URL copied to clipboard");
+        Ok(())
     }
 
     fn power_tools_modal(&mut self, ui: &mut egui::Ui) {
